@@ -1,0 +1,143 @@
+-- 0-axiom Mechanized Theorems for `cmsis_dsp_base`:
+-- 1. Q15 saturation (`ssat16_z`): bounds, idempotence, identity on in-range values (over ℤ)
+-- 2. Q15 FIR 4-tap inner product: exact linearity & homogeneity (over ℤ via ℤ ↪ ℚ ring reflection)
+-- 3. Park / InvPark FOC transform: Parseval energy conservation & exact invertibility (over ℚ)
+-- 4. Clarke / InvClarke FOC transform: exact invertibility under 3*k^2 = 1 and 2*half = 1 (over ℚ)
+-- 5. DF2T Biquad (CMSIS-DSP negated a1/a2 convention): exact steady-state DC gain law (over ℚ)
+
+from Rattle.cmsis_dsp_base.specs use
+    clarke_alpha_q, clarke_beta_q, df2t_d1_next_q, df2t_d2_next_q, df2t_y_from_state_q,
+    fir_q15_dot4_z, inv_clarke_a_q, inv_clarke_b_q, inv_park_alpha_q, inv_park_beta_q,
+    park_d_q, park_q_q, q15_max_z, q15_min_z, q2, q3, ssat16_z
+from Rattle.dsp_core.specs.Lemmas.ZRing use to_rat_add, to_rat_inj, to_rat_mul
+from RattleFloats.Solve.Rat use alike, atom, follows, lin, ring
+from RattleIntegers.Integer use ℤ, ◌*ℤ◌, ◌+ℤ◌, ◌≤ℤ◌
+from reals.Rational.Rat use ℚ, 𝟘, 𝟙, ◌+◌ as ◌+ℚ◌, ◌-◌ as ◌-ℚ◌, ◌*◌ as ◌*ℚ◌
+from std.Path use ap, ◌∙◌, ◌≡◌
+
+-- ============================================================================
+-- 1. Q15 saturation laws over ℤ
+-- ============================================================================
+
+pub ssat16_bounds_z : (x : ℤ) → (q15_min_z ≤ℤ ssat16_z x) × (ssat16_z x ≤ℤ q15_max_z)
+ssat16_bounds_z x = grind
+
+pub ssat16_in_range_z : (x : ℤ) → q15_min_z ≤ℤ x → x ≤ℤ q15_max_z → ssat16_z x ≡ x
+ssat16_in_range_z x lo hi = grind
+
+pub ssat16_idempotent_z : (x : ℤ) → ssat16_z (ssat16_z x) ≡ ssat16_z x
+ssat16_idempotent_z x = grind
+
+-- ============================================================================
+-- 2. Q15 FIR 4-tap exact linearity over ℤ
+-- ============================================================================
+
+pub fir_q15_dot4_linear_add_z :
+    (x0 x1 x2 x3 y0 y1 y2 y3 h0 h1 h2 h3 : ℤ)
+    → fir_q15_dot4_z (x0 +ℤ y0) (x1 +ℤ y1) (x2 +ℤ y2) (x3 +ℤ y3) h0 h1 h2 h3
+      ≡ fir_q15_dot4_z x0 x1 x2 x3 h0 h1 h2 h3 +ℤ fir_q15_dot4_z y0 y1 y2 y3 h0 h1 h2 h3
+fir_q15_dot4_linear_add_z x0 x1 x2 x3 y0 y1 y2 y3 h0 h1 h2 h3 =
+    to_rat_inj _ _ (simp (to_rat_add, to_rat_mul) (ring (reify atom) unfold alike in tt))
+
+pub fir_q15_dot4_linear_scale_z :
+    (a x0 x1 x2 x3 h0 h1 h2 h3 : ℤ)
+    → fir_q15_dot4_z (a *ℤ x0) (a *ℤ x1) (a *ℤ x2) (a *ℤ x3) h0 h1 h2 h3
+      ≡ a *ℤ fir_q15_dot4_z x0 x1 x2 x3 h0 h1 h2 h3
+fir_q15_dot4_linear_scale_z a x0 x1 x2 x3 h0 h1 h2 h3 =
+    to_rat_inj _ _ (simp (to_rat_add, to_rat_mul) (ring (reify atom) unfold alike in tt))
+
+-- ============================================================================
+-- 3. Park / InvPark Orthogonality & Parseval Energy Conservation over ℚ
+-- ============================================================================
+
+pub park_parseval_scaled_q : (ialpha ibeta s c : ℚ)
+    → park_d_q ialpha ibeta s c *ℚ park_d_q ialpha ibeta s c
+      +ℚ park_q_q ialpha ibeta s c *ℚ park_q_q ialpha ibeta s c
+      ≡ (c *ℚ c +ℚ s *ℚ s) *ℚ (ialpha *ℚ ialpha +ℚ ibeta *ℚ ibeta)
+park_parseval_scaled_q ialpha ibeta s c = ring (reify atom) unfold alike in tt
+
+pub park_parseval_q : (ialpha ibeta s c : ℚ)
+    → c *ℚ c +ℚ s *ℚ s ≡ 𝟙
+    → park_d_q ialpha ibeta s c *ℚ park_d_q ialpha ibeta s c
+      +ℚ park_q_q ialpha ibeta s c *ℚ park_q_q ialpha ibeta s c
+      ≡ ialpha *ℚ ialpha +ℚ ibeta *ℚ ibeta
+park_parseval_q ialpha ibeta s c hu =
+    park_parseval_scaled_q ialpha ibeta s c
+    ∙ rw hu (ring (reify atom) unfold alike in tt)
+
+pub park_inv_park_alpha_scaled_q : (ialpha ibeta s c : ℚ)
+    → inv_park_alpha_q (park_d_q ialpha ibeta s c) (park_q_q ialpha ibeta s c) s c
+      ≡ (c *ℚ c +ℚ s *ℚ s) *ℚ ialpha
+park_inv_park_alpha_scaled_q ialpha ibeta s c = ring (reify atom) unfold alike in tt
+
+pub park_inv_park_beta_scaled_q : (ialpha ibeta s c : ℚ)
+    → inv_park_beta_q (park_d_q ialpha ibeta s c) (park_q_q ialpha ibeta s c) s c
+      ≡ (c *ℚ c +ℚ s *ℚ s) *ℚ ibeta
+park_inv_park_beta_scaled_q ialpha ibeta s c = ring (reify atom) unfold alike in tt
+
+pub park_inv_park_alpha_q : (ialpha ibeta s c : ℚ)
+    → c *ℚ c +ℚ s *ℚ s ≡ 𝟙
+    → inv_park_alpha_q (park_d_q ialpha ibeta s c) (park_q_q ialpha ibeta s c) s c ≡ ialpha
+park_inv_park_alpha_q ialpha ibeta s c hu =
+    park_inv_park_alpha_scaled_q ialpha ibeta s c
+    ∙ rw hu (ring (reify atom) unfold alike in tt)
+
+pub park_inv_park_beta_q : (ialpha ibeta s c : ℚ)
+    → c *ℚ c +ℚ s *ℚ s ≡ 𝟙
+    → inv_park_beta_q (park_d_q ialpha ibeta s c) (park_q_q ialpha ibeta s c) s c ≡ ibeta
+park_inv_park_beta_q ialpha ibeta s c hu =
+    park_inv_park_beta_scaled_q ialpha ibeta s c
+    ∙ rw hu (ring (reify atom) unfold alike in tt)
+
+-- ============================================================================
+-- 4. Clarke / InvClarke Exact Invertibility over ℚ
+-- ============================================================================
+
+pub clarke_inv_clarke_a_q : (ia ib : ℚ)
+    → inv_clarke_a_q (clarke_alpha_q ia ib) ib ≡ ia
+clarke_inv_clarke_a_q ia ib = ring (reify atom) unfold alike in tt
+
+pub clarke_inv_clarke_b_scaled_q : (half k ia ib : ℚ)
+    → inv_clarke_b_q half k (clarke_alpha_q ia ib) (clarke_beta_q k ia ib)
+      ≡ half *ℚ ((q3 *ℚ (k *ℚ k) -ℚ 𝟙) *ℚ ia +ℚ (q2 *ℚ (q3 *ℚ (k *ℚ k))) *ℚ ib)
+clarke_inv_clarke_b_scaled_q half k ia ib = ring (reify atom) unfold alike in tt
+
+pub clarke_inv_clarke_b_q : (half k ia ib : ℚ)
+    → q3 *ℚ (k *ℚ k) ≡ 𝟙
+    → q2 *ℚ half ≡ 𝟙
+    → inv_clarke_b_q half k (clarke_alpha_q ia ib) (clarke_beta_q k ia ib) ≡ ib
+clarke_inv_clarke_b_q half k ia ib hk hh =
+    let s1 : inv_clarke_b_q half k (clarke_alpha_q ia ib) (clarke_beta_q k ia ib)
+             ≡ (q2 *ℚ half) *ℚ ib =
+        clarke_inv_clarke_b_scaled_q half k ia ib
+        ∙ rw hk (ring (reify atom) unfold alike in tt) in
+    s1 ∙ rw hh (ring (reify atom) unfold alike in tt)
+
+-- ============================================================================
+-- 5. DF2T Biquad Steady-State DC Gain Law over ℚ
+-- ============================================================================
+-- Under CMSIS-DSP's negated feedback convention (a1 = -a1_std, a2 = -a2_std):
+-- If (y, d1, d2) is a fixed point for constant input x:
+--   y  = b0*x + d1
+--   d1 = b1*x + d2 + a1*y
+--   d2 = b2*x + a2*y
+-- Then (1 - a1 - a2) * y ≡ (b0 + b1 + b2) * x.
+
+pub biquad_df2t_steady_state_dc_q :
+    (b0 b1 b2 a1 a2 x y d1 d2 : ℚ)
+    → y ≡ df2t_y_from_state_q b0 x d1
+    → d1 ≡ df2t_d1_next_q b1 a1 x y d2
+    → d2 ≡ df2t_d2_next_q b2 a2 x y
+    → (𝟙 -ℚ a1 -ℚ a2) *ℚ y ≡ (b0 +ℚ b1 +ℚ b2) *ℚ x
+biquad_df2t_steady_state_dc_q b0 b1 b2 a1 a2 x y d1 d2 hy hd1 hd2 =
+    let e1 : y -ℚ b0 *ℚ x -ℚ d1 ≡ 𝟘 =
+        ap (λ u. u -ℚ b0 *ℚ x -ℚ d1) hy ∙ ring (reify atom) unfold alike in tt in
+    let e2 : d1 -ℚ b1 *ℚ x -ℚ d2 -ℚ a1 *ℚ y ≡ 𝟘 =
+        ap (λ u. u -ℚ b1 *ℚ x -ℚ d2 -ℚ a1 *ℚ y) hd1 ∙ ring (reify atom) unfold alike in tt in
+    let e3 : d2 -ℚ b2 *ℚ x -ℚ a2 *ℚ y ≡ 𝟘 =
+        ap (λ u. u -ℚ b2 *ℚ x -ℚ a2 *ℚ y) hd2 ∙ ring (reify atom) unfold alike in tt in
+    let sum0 : (y -ℚ b0 *ℚ x -ℚ d1) +ℚ (d1 -ℚ b1 *ℚ x -ℚ d2 -ℚ a1 *ℚ y) +ℚ (d2 -ℚ b2 *ℚ x -ℚ a2 *ℚ y) ≡ 𝟘 =
+        rw (e1, e2, e3) (ring (reify atom) unfold alike in tt) in
+    let lhs : (𝟙 -ℚ a1 -ℚ a2) *ℚ y -ℚ (b0 +ℚ b1 +ℚ b2) *ℚ x ≡ 𝟘 =
+        (ring (reify atom) unfold alike in tt) ∙ sum0 in
+    lin lhs (reify atom) unfold follows in tt

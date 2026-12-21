@@ -1,0 +1,132 @@
+{
+  "slug": "cmsis_dsp",
+  "rounds": 15,
+  "seed": 20261221,
+  "cpu": 0,
+  "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+  "git_commit": "14de1df4f05202a6ff4996af5f0cdbc3d378bc7e",
+  "platform": "Linux-7.3.6-11-omarchy-x86_64-with-glibc2.44",
+  "summary": {
+    "fir_f32_4096x64": {
+      "orig_us": 27.841,
+      "orig_p99_us": 30.736,
+      "rattle_opt_us": 7.46,
+      "rattle_opt_p99_us": 9.777,
+      "backport_us": 6.784,
+      "backport_p99_us": 8.917,
+      "rattle_speedup": 3.7320375335120644,
+      "backport_speedup": 4.103920990566038,
+      "capture_pct": 103.31681468033953
+    },
+    "fir_q15_4096x64": {
+      "orig_us": 77.908,
+      "orig_p99_us": 80.802,
+      "rattle_opt_us": 29.74,
+      "rattle_opt_p99_us": 34.305,
+      "backport_us": 20.297,
+      "backport_p99_us": 22.719,
+      "rattle_speedup": 2.619636852723605,
+      "backport_speedup": 3.838399763511849,
+      "capture_pct": 119.60430161102806
+    },
+    "biquad_df2t_f32_4096x2": {
+      "orig_us": 15.783,
+      "orig_p99_us": 16.537,
+      "rattle_opt_us": 7.922,
+      "rattle_opt_p99_us": 8.734,
+      "backport_us": 8.195,
+      "backport_p99_us": 9.005,
+      "rattle_speedup": 1.9922999242615502,
+      "backport_speedup": 1.9259304453935324,
+      "capture_pct": 96.52715939447907
+    },
+    "rfft_fast_f32_256_fwd+inv": {
+      "orig_us": 1.234,
+      "orig_p99_us": 1.639,
+      "rattle_opt_us": 1.01,
+      "rattle_opt_p99_us": 1.438,
+      "backport_us": 1.063,
+      "backport_p99_us": 1.417,
+      "rattle_speedup": 1.2217821782178218,
+      "backport_speedup": 1.1608654750705552,
+      "capture_pct": 76.33928571428574
+    },
+    "rfft_fast_f32_1024_fwd+inv": {
+      "orig_us": 5.007,
+      "orig_p99_us": 6.567,
+      "rattle_opt_us": 4.101,
+      "rattle_opt_p99_us": 5.045,
+      "backport_us": 4.229,
+      "backport_p99_us": 5.754,
+      "rattle_speedup": 1.220921726408193,
+      "backport_speedup": 1.183967841097186,
+      "capture_pct": 85.87196467991168
+    },
+    "cfft_f32_256_fwd+inv": {
+      "orig_us": 1.965,
+      "orig_p99_us": 2.559,
+      "rattle_opt_us": 1.85,
+      "rattle_opt_p99_us": 2.439,
+      "backport_us": 1.97,
+      "backport_p99_us": 2.598,
+      "rattle_speedup": 1.0621621621621622,
+      "backport_speedup": 0.9974619289340102,
+      "capture_pct": -4.347826086956429
+    },
+    "cfft_q15_256_fwd": {
+      "orig_us": 1.654,
+      "orig_p99_us": 1.938,
+      "rattle_opt_us": 1.652,
+      "rattle_opt_p99_us": 1.967,
+      "backport_us": 1.652,
+      "backport_p99_us": 1.931,
+      "rattle_speedup": 1.0012106537530265,
+      "backport_speedup": 1.0012106537530265,
+      "capture_pct": 100.0
+    },
+    "pid_f32_1024": {
+      "orig_us": 0.634,
+      "orig_p99_us": 0.781,
+      "rattle_opt_us": 0.635,
+      "rattle_opt_p99_us": 0.883,
+      "backport_us": 0.635,
+      "backport_p99_us": 0.809,
+      "rattle_speedup": 0.9984251968503937,
+      "backport_speedup": 0.9984251968503937,
+      "capture_pct": 100.0
+    },
+    "foc_chain_f32_1024": {
+      "orig_us": 0.862,
+      "orig_p99_us": 1.109,
+      "rattle_opt_us": 0.883,
+      "rattle_opt_p99_us": 1.187,
+      "backport_us": 0.883,
+      "backport_p99_us": 1.171,
+      "rattle_speedup": 0.9762174405436014,
+      "backport_speedup": 0.9762174405436014,
+      "capture_pct": 100.0
+    },
+    "lms_norm_f32_4096x32": {
+      "orig_us": 126.693,
+      "orig_p99_us": 132.302,
+      "rattle_opt_us": 104.658,
+      "rattle_opt_p99_us": 108.103,
+      "backport_us": 105.55,
+      "backport_p99_us": 109.081,
+      "rattle_speedup": 1.2105429111964685,
+      "backport_speedup": 1.200312648034107,
+      "capture_pct": 95.95189471295667
+    },
+    "END_TO_END_SUM": {
+      "orig_us": 259.539,
+      "orig_p99_us": 259.539,
+      "rattle_opt_us": 160.076,
+      "rattle_opt_p99_us": 160.076,
+      "backport_us": 151.834,
+      "backport_p99_us": 151.834,
+      "rattle_speedup": 1.62134860941053,
+      "backport_speedup": 1.7093602223480906,
+      "capture_pct": 108.2864984969285
+    }
+  }
+}

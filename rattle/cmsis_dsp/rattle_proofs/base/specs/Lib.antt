@@ -1,0 +1,82 @@
+-- Formal specifications for `cmsis_dsp_base`:
+-- - Regime A (ℤ): exact Q15 saturation (`ssat16`) and FIR inner product linearity
+-- - Regime B / Algebraic (ℚ): Clarke / Park orthogonality & Parseval, DF2T biquad steady-state DC gain
+
+from RattleIntegers.Integer use ltb_ℤ, negative, pos, ℤ, ◌*ℤ◌, ◌+ℤ◌, ◌-ℤ◌, ◌<ℤ◌, ◌≤ℤ◌
+from reals.Rational.Rat use ℚ, 𝟘, 𝟙, ◌+◌ as ◌+ℚ◌, ◌-◌ as ◌-ℚ◌, ◌*◌ as ◌*ℚ◌
+from std.Bool use Bool, cond, false, true
+from std.Path use ◌≡◌
+
+-- ============================================================================
+-- Regime A (ℤ): Q15 saturation & FIR inner products
+-- ============================================================================
+
+abbrev pub q15_max_z : ℤ
+q15_max_z = pos 32767
+
+abbrev pub q15_min_z : ℤ
+q15_min_z = negative 32768
+
+abbrev pub ssat16_z : ℤ → ℤ
+ssat16_z x =
+    cond (ltb_ℤ q15_max_z x)
+        q15_max_z
+        (cond (ltb_ℤ x q15_min_z) q15_min_z x)
+
+abbrev pub fir_q15_dot4_z : ℤ → ℤ → ℤ → ℤ → ℤ → ℤ → ℤ → ℤ → ℤ
+fir_q15_dot4_z x0 x1 x2 x3 h0 h1 h2 h3 =
+    ((x0 *ℤ h0 +ℤ x1 *ℤ h1) +ℤ x2 *ℤ h2) +ℤ x3 *ℤ h3
+
+-- ============================================================================
+-- Rational (ℚ): Clarke / Park FOC transforms & DF2T biquad steady state
+-- ============================================================================
+
+abbrev pub q2 : ℚ
+q2 = 𝟙 +ℚ 𝟙
+
+abbrev pub q3 : ℚ
+q3 = q2 +ℚ 𝟙
+
+-- Forward Park: (id, iq) = (iα*c + iβ*s, -iα*s + iβ*c)
+abbrev pub park_d_q : ℚ → ℚ → ℚ → ℚ → ℚ
+park_d_q ialpha ibeta s c = ialpha *ℚ c +ℚ ibeta *ℚ s
+
+abbrev pub park_q_q : ℚ → ℚ → ℚ → ℚ → ℚ
+park_q_q ialpha ibeta s c = (𝟘 -ℚ ialpha) *ℚ s +ℚ ibeta *ℚ c
+
+-- Inverse Park: (iα, iβ) = (id*c - iq*s, id*s + iq*c)
+abbrev pub inv_park_alpha_q : ℚ → ℚ → ℚ → ℚ → ℚ
+inv_park_alpha_q id iq s c = id *ℚ c -ℚ iq *ℚ s
+
+abbrev pub inv_park_beta_q : ℚ → ℚ → ℚ → ℚ → ℚ
+inv_park_beta_q id iq s c = id *ℚ s +ℚ iq *ℚ c
+
+-- Forward Clarke (parameterized by k = 1/sqrt(3) with 3*k^2 = 1):
+-- iα = ia, iβ = k * ia + (2*k) * ib
+abbrev pub clarke_alpha_q : ℚ → ℚ → ℚ
+clarke_alpha_q ia _ = ia
+
+abbrev pub clarke_beta_q : ℚ → ℚ → ℚ → ℚ
+clarke_beta_q k ia ib = k *ℚ ia +ℚ (q2 *ℚ k) *ℚ ib
+
+-- Inverse Clarke (with half = 1/2, sqrt3_half = (3/2)*k):
+-- ia = iα, ib = -half * iα + (3 * half * k) * iβ
+abbrev pub inv_clarke_a_q : ℚ → ℚ → ℚ
+inv_clarke_a_q ialpha _ = ialpha
+
+abbrev pub inv_clarke_b_q : ℚ → ℚ → ℚ → ℚ → ℚ
+inv_clarke_b_q half k ialpha ibeta = (𝟘 -ℚ half) *ℚ ialpha +ℚ (q3 *ℚ half *ℚ k) *ℚ ibeta
+
+-- DF2T Biquad steady-state equations (CMSIS-DSP negated a1, a2 sign convention):
+--   y  = b0 * x + d1
+--   d1 = b1 * x + d2 + a1 * y
+--   d2 = b2 * x + a2 * y
+-- Eliminating d1 and d2 yields: (1 - a1 - a2) * y = (b0 + b1 + b2) * x
+abbrev pub df2t_y_from_state_q : ℚ → ℚ → ℚ → ℚ
+df2t_y_from_state_q b0 x d1 = b0 *ℚ x +ℚ d1
+
+abbrev pub df2t_d1_next_q : ℚ → ℚ → ℚ → ℚ → ℚ → ℚ
+df2t_d1_next_q b1 a1 x y d2 = (b1 *ℚ x +ℚ d2) +ℚ a1 *ℚ y
+
+abbrev pub df2t_d2_next_q : ℚ → ℚ → ℚ → ℚ → ℚ
+df2t_d2_next_q b2 a2 x y = b2 *ℚ x +ℚ a2 *ℚ y

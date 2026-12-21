@@ -1,0 +1,297 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! C ABI bridge for proved `cmsis_dsp` baseline (`cmsis_dsp_base`) and
+//! AVX2 SIMD optimized (`cmsis_dsp_opt`) kernels.
+
+// ---- Baseline proved kernels (`cmsis_dsp_base`) ----
+
+#[unsafe(no_mangle)]
+pub extern "C" fn cmsis_dsp_rattle_fir_f32_base(
+    coeffs: &[f32],
+    state: &mut [f32],
+    src: &[f32],
+    dst: &mut [f32],
+)
+    requires {
+        (1 ≤ length coeffs.now)
+        × (length dst.old ≡ length src.now)
+        × (length coeffs.now + length src.now ≤ length state.old + 1)
+        × (length coeffs.now + length src.now ≤ 1073741824)
+    }
+    ensures {
+        (length state.new ≡ length state.old)
+        × (length dst.new ≡ length dst.old)
+    }
+{
+    cmsis_dsp_base::fir_f32_base(coeffs, state, src, dst);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn cmsis_dsp_rattle_fir_q15_base(
+    coeffs: &[i16],
+    state: &mut [i16],
+    src: &[i16],
+    dst: &mut [i16],
+)
+    requires {
+        (4 ≤ length coeffs.now)
+        × (length coeffs.now % 2 ≡ 0)
+        × (length coeffs.now ≤ 65536)
+        × (length dst.old ≡ length src.now)
+        × (length coeffs.now + length src.now ≤ length state.old)
+        × (length coeffs.now + length src.now ≤ 1073741824)
+    }
+    ensures {
+        (length state.new ≡ length state.old)
+        × (length dst.new ≡ length dst.old)
+    }
+{
+    cmsis_dsp_base::fir_q15_base(coeffs, state, src, dst);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn cmsis_dsp_rattle_biquad_df2t_f32_base(
+    num_stages: usize,
+    coeffs: &[f32],
+    state: &mut [f32],
+    src: &[f32],
+    dst: &mut [f32],
+)
+    requires {
+        (1 ≤ num_stages)
+        × (num_stages ≤ 1024)
+        × (5 * num_stages ≤ length coeffs.now)
+        × (2 * num_stages ≤ length state.old)
+        × (length dst.old ≡ length src.now)
+    }
+    ensures {
+        (length state.new ≡ length state.old)
+        × (length dst.new ≡ length dst.old)
+    }
+{
+    cmsis_dsp_base::biquad_df2t_f32_base(num_stages, coeffs, state, src, dst);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn cmsis_dsp_rattle_lms_norm_f32_base(
+    num_taps: usize,
+    mu: f32,
+    coeffs: &mut [f32],
+    state: &mut [f32],
+    energy_x0: &mut [f32],
+    src: &[f32],
+    ref_sig: &[f32],
+    out: &mut [f32],
+    err: &mut [f32],
+)
+    requires {
+        (1 ≤ num_taps)
+        × (num_taps ≤ length coeffs.old)
+        × (2 ≤ length energy_x0.old)
+        × (length ref_sig.now ≡ length src.now)
+        × (length out.old ≡ length src.now)
+        × (length err.old ≡ length src.now)
+        × (num_taps + length src.now ≤ length state.old + 1)
+        × (num_taps + length src.now ≤ 1073741824)
+    }
+    ensures {
+        (length coeffs.new ≡ length coeffs.old)
+        × (length state.new ≡ length state.old)
+        × (length energy_x0.new ≡ length energy_x0.old)
+        × (length out.new ≡ length out.old)
+        × (length err.new ≡ length err.old)
+    }
+{
+    cmsis_dsp_base::lms_norm_f32_base(
+        num_taps, mu, coeffs, state, energy_x0, src, ref_sig, out, err,
+    );
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn cmsis_dsp_rattle_cfft_f32_base(
+    buf: &mut [f32],
+    tw: &[f32],
+    bitrev: &[u16],
+    ifft_flag: bool,
+    bit_reverse_flag: bool,
+)
+    requires {
+        (length buf.old ≡ 256 ⊎ length buf.old ≡ 512 ⊎ length buf.old ≡ 1024)
+        × (length buf.old ≤ length tw.now)
+        × (length bitrev.now % 2 ≡ 0)
+    }
+    ensures { length buf.new ≡ length buf.old }
+{
+    cmsis_dsp_base::cfft_f32_base(buf, tw, bitrev, ifft_flag, bit_reverse_flag);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn cmsis_dsp_rattle_rfft_fast_f32_base(
+    work: &mut [f32],
+    dst: &mut [f32],
+    cfft_tw: &[f32],
+    bitrev: &[u16],
+    rfft_tw: &[f32],
+    ifft_flag: bool,
+)
+    requires {
+        (length work.old ≡ 256 ⊎ length work.old ≡ 1024)
+        × (length dst.old ≡ length work.old)
+        × (length work.old ≤ length cfft_tw.now)
+        × (length bitrev.now % 2 ≡ 0)
+        × (length work.old ≤ length rfft_tw.now)
+    }
+    ensures {
+        (length work.new ≡ length work.old)
+        × (length dst.new ≡ length dst.old)
+    }
+{
+    cmsis_dsp_base::rfft_fast_f32_base(work, dst, cfft_tw, bitrev, rfft_tw, ifft_flag);
+}
+
+// ---- Roofline-optimized proved AVX2 SIMD kernels (`cmsis_dsp_opt`) ----
+
+#[unsafe(no_mangle)]
+pub extern "C" fn cmsis_dsp_rattle_fir_f32_opt(
+    coeffs: &[f32],
+    state: &mut [f32],
+    src: &[f32],
+    dst: &mut [f32],
+)
+    requires {
+        (1 ≤ length coeffs.now)
+        × (length dst.old ≡ length src.now)
+        × (length coeffs.now + length src.now ≤ length state.old + 1)
+        × (length coeffs.now + length src.now ≤ 1073741824)
+    }
+    ensures {
+        (length state.new ≡ length state.old)
+        × (length dst.new ≡ length dst.old)
+    }
+{
+    cmsis_dsp_opt::opt_fir_f32(coeffs, state, src, dst);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn cmsis_dsp_rattle_fir_q15_opt(
+    coeffs: &[i16],
+    state: &mut [i16],
+    src: &[i16],
+    dst: &mut [i16],
+)
+    requires {
+        (4 ≤ length coeffs.now)
+        × (length coeffs.now % 2 ≡ 0)
+        × (length coeffs.now ≤ 65536)
+        × (length dst.old ≡ length src.now)
+        × (length coeffs.now + length src.now ≤ length state.old)
+        × (length coeffs.now + length src.now ≤ 1073741824)
+    }
+    ensures {
+        (length state.new ≡ length state.old)
+        × (length dst.new ≡ length dst.old)
+    }
+{
+    cmsis_dsp_opt::opt_fir_q15(coeffs, state, src, dst);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn cmsis_dsp_rattle_biquad_df2t_f32_opt(
+    num_stages: usize,
+    coeffs: &[f32],
+    state: &mut [f32],
+    src: &[f32],
+    dst: &mut [f32],
+)
+    requires {
+        (1 ≤ num_stages)
+        × (num_stages ≤ 1024)
+        × (5 * num_stages ≤ length coeffs.now)
+        × (2 * num_stages ≤ length state.old)
+        × (length dst.old ≡ length src.now)
+    }
+    ensures {
+        (length state.new ≡ length state.old)
+        × (length dst.new ≡ length dst.old)
+    }
+{
+    cmsis_dsp_opt::opt_biquad_df2t_f32(num_stages, coeffs, state, src, dst);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn cmsis_dsp_rattle_lms_norm_f32_opt(
+    num_taps: usize,
+    mu: f32,
+    coeffs: &mut [f32],
+    state: &mut [f32],
+    energy_x0: &mut [f32],
+    src: &[f32],
+    ref_sig: &[f32],
+    out: &mut [f32],
+    err: &mut [f32],
+)
+    requires {
+        (1 ≤ num_taps)
+        × (num_taps ≤ length coeffs.old)
+        × (2 ≤ length energy_x0.old)
+        × (length ref_sig.now ≡ length src.now)
+        × (length out.old ≡ length src.now)
+        × (length err.old ≡ length src.now)
+        × (num_taps + length src.now ≤ length state.old + 1)
+        × (num_taps + length src.now ≤ 1073741824)
+    }
+    ensures {
+        (length coeffs.new ≡ length coeffs.old)
+        × (length state.new ≡ length state.old)
+        × (length energy_x0.new ≡ length energy_x0.old)
+        × (length out.new ≡ length out.old)
+        × (length err.new ≡ length err.old)
+    }
+{
+    cmsis_dsp_opt::opt_lms_norm_f32(
+        num_taps, mu, coeffs, state, energy_x0, src, ref_sig, out, err,
+    );
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn cmsis_dsp_rattle_cfft_f32_opt(
+    buf: &mut [f32],
+    tw: &[f32],
+    bitrev: &[u16],
+    ifft_flag: bool,
+    bit_reverse_flag: bool,
+)
+    requires {
+        (length buf.old ≡ 256 ⊎ length buf.old ≡ 512 ⊎ length buf.old ≡ 1024)
+        × (length buf.old ≤ length tw.now)
+        × (length bitrev.now % 2 ≡ 0)
+    }
+    ensures { length buf.new ≡ length buf.old }
+{
+    cmsis_dsp_opt::opt_cfft_f32(buf, tw, bitrev, ifft_flag, bit_reverse_flag);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn cmsis_dsp_rattle_rfft_fast_f32_opt(
+    work: &mut [f32],
+    dst: &mut [f32],
+    cfft_tw: &[f32],
+    bitrev: &[u16],
+    rfft_tw: &[f32],
+    ifft_flag: bool,
+)
+    requires {
+        (length work.old ≡ 256 ⊎ length work.old ≡ 1024)
+        × (length dst.old ≡ length work.old)
+        × (length work.old ≤ length cfft_tw.now)
+        × (length bitrev.now % 2 ≡ 0)
+        × (length work.old ≤ length rfft_tw.now)
+    }
+    ensures {
+        (length work.new ≡ length work.old)
+        × (length dst.new ≡ length dst.old)
+    }
+{
+    cmsis_dsp_opt::opt_rfft_fast_f32(work, dst, cfft_tw, bitrev, rfft_tw, ifft_flag);
+}

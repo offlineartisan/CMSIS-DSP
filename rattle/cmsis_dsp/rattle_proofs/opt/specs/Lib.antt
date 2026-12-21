@@ -1,0 +1,55 @@
+-- Exact IEEE-754 binary32 (`f32x8`) and exact ℤ (`i32x8`, `i64x4`) SIMD lane specifications
+-- for `cmsis_dsp_opt`.
+
+from Rattle.core.specs.Numbers.Simd use i16 as simd_i16, i32 as simd_i32, i64 as simd_i64
+pub from Rattle.dsp_core.specs use clane_f32, lane_f32, lane_z
+from RattleIeee.Arithmetic use add, mul, sub
+pub from RattleIeee.Float use Float, Format, binary32, canonical_nan, canonicalize
+from RattleIntegers.Integer use ltb_ℤ, negative, pos, ℤ
+from std.Bool use cond
+
+-- Exact non-FMA binary32 MAC: acc + (x * c)
+abbrev pub mac32 : Float → Float → Float → Float
+mac32 acc x c = add binary32 acc (mul binary32 x c)
+
+-- Exact binary32 RFFT stage butterfly (forward)
+abbrev pub rfft_stage32 : Float → Float → Float → Float → Float → Float → Float → Float × Float
+rfft_stage32 xar xai xbr xbi twr twi half =
+    let t1a = sub binary32 xbr xar in
+    let t1b = add binary32 xbi xai in
+    let p0 = mul binary32 twr t1a in
+    let p1 = mul binary32 twi t1a in
+    let p2 = mul binary32 twr t1b in
+    let p3 = mul binary32 twi t1b in
+    ( mul binary32 half (add binary32 (add binary32 (add binary32 xar xbr) p0) p3)
+    , mul binary32 half (sub binary32 (add binary32 (sub binary32 xai xbi) p1) p2)
+    )
+
+-- Exact binary32 RFFT merge butterfly (inverse)
+abbrev pub rfft_merge32 : Float → Float → Float → Float → Float → Float → Float → Float × Float
+rfft_merge32 xar xai xbr xbi twr twi half =
+    let t1a = sub binary32 xar xbr in
+    let t1b = add binary32 xai xbi in
+    let r = mul binary32 twr t1a in
+    let s = mul binary32 twi t1b in
+    let t = mul binary32 twi t1a in
+    let u = mul binary32 twr t1b in
+    ( mul binary32 half (sub binary32 (sub binary32 (add binary32 xar xbr) r) s)
+    , mul binary32 half (sub binary32 (add binary32 (sub binary32 xai xbi) t) u)
+    )
+
+-- Signed integer SIMD Q15 exact specs
+abbrev pub q15_mul32_z : ℤ → ℤ → ℤ
+q15_mul32_z x c = simd_i32.mul (simd_i32.from_number (simd_i16.to_number x)) c
+
+abbrev pub q15_mac64_z : ℤ → ℤ → ℤ → ℤ
+q15_mac64_z acc x c =
+    simd_i64.add acc
+        (simd_i64.from_number (simd_i32.to_number
+            (simd_i32.mul (simd_i32.from_number (simd_i16.to_number x)) c)))
+
+abbrev pub ssat16_z : ℤ → ℤ
+ssat16_z x =
+    cond (ltb_ℤ (pos 32767) x)
+        (pos 32767)
+        (cond (ltb_ℤ x (negative 32768)) (negative 32768) x)

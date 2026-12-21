@@ -1,0 +1,90 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌<◌
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements
+from Rattle.core.specs.Lemmas.Numbers.Simd use lanes
+from Rattle.core.specs.Numbers.Simd use i16 as simd_i16, i32 as simd_i32, i64 as simd_i64
+from Rattle.dsp_core.specs.Lemmas.Canon use
+    add-canon-l, add-canon-r, mul-canon-l, mul-canon-r, sub-canon-l, sub-canon-r
+from Rattle.dsp_core.specs.Lemmas.SimdLanes use
+    simd_add_cc, simd_f32_op, simd_sub_cc, simd_z_map, simd_z_op
+use Rattle.cmsis_dsp_opt.crate.needs
+from Rattle.cmsis_dsp_opt.specs use clane_f32, lane_f32
+from RattleIeee.Arithmetic use add, mul, sub
+from RattleIeee.Float use Float, binary32, canonicalize
+from native.List use length
+from std.List use List, map, zip_with
+from std.Path use sym, ◌∙◌, ◌≡◌
+
+simd_mul_rc :
+    (a b r : List Float) (l : ℕ)
+    → map canonicalize r ≡ zip_with (mul binary32) a b → l < length a → l < length b
+    → clane_f32 r l ≡ mul binary32 (lane_f32 a l) (clane_f32 b l)
+simd_mul_rc a b r l eq ia ib =
+    simd_f32_op (mul binary32) a b r l eq ia ib
+    ∙ sym (mul-canon-r binary32 (lane_f32 a l) (lane_f32 b l))
+
+pub ruleset default_tactic = (with_elements, auto, lanes, add-canon-l, add-canon-r, sub-canon-l, sub-canon-r, mul-canon-l, mul-canon-r)
+
+-- 1. Proved f32x8 non-FMA MAC lane equivalence
+pub fir_mac_f32x8-returns {𝓁} : needs.fir_mac_f32x8-returns-goal {𝓁}
+fir_mac_f32x8-returns known l lt =
+    let hm = simd_f32_op (mul binary32) known.args.x known.args.c known.mul-p.result l known.mul-p.ensures.value omega omega in
+    let ha = simd_f32_op (add binary32) known.args.acc known.mul-p.result known.add.result l known.add.ensures.value omega omega in
+    let cr = add-canon-r binary32 (lane_f32 known.args.acc l) (lane_f32 known.mul-p.result l) in
+    grind_qf only (hm, ha, cr)
+
+-- 2. Proved i32x8 Q15 product lane equivalence
+pub q15_mul_i32x8-returns {𝓁} : needs.q15_mul_i32x8-returns-goal {𝓁}
+q15_mul_i32x8-returns known l lt =
+    let hc = simd_z_map (λ z. simd_i32.from_number (simd_i16.to_number z)) known.args.x known.cast-x32.result l known.cast-x32.ensures.value omega in
+    let hm = simd_z_op simd_i32.mul known.cast-x32.result known.args.c known.mul.result l known.mul.ensures.value omega omega in
+    grind_qf only (hc, hm)
+
+-- 3. Proved i64x4 Q15 MAC lane equivalence (exact 32-bit product widened to i64)
+pub q15_mac_i64x4-returns {𝓁} : needs.q15_mac_i64x4-returns-goal {𝓁}
+q15_mac_i64x4-returns known l lt =
+    let hc = simd_z_map (λ z. simd_i32.from_number (simd_i16.to_number z)) known.args.x known.cast-x32.result l known.cast-x32.ensures.value omega in
+    let hm = simd_z_op simd_i32.mul known.cast-x32.result known.args.c known.mul-p32.result l known.mul-p32.ensures.value omega omega in
+    let hw = simd_z_map (λ z. simd_i64.from_number (simd_i32.to_number z)) known.mul-p32.result known.cast-p64.result l known.cast-p64.ensures.value omega in
+    let ha = simd_z_op simd_i64.add known.args.acc known.cast-p64.result known.add.result l known.add.ensures.value omega omega in
+    grind_qf only (hc, hm, hw, ha)
+
+-- 4. Proved f32x8 forward RFFT stage butterfly lane equivalence
+pub rfft_stage_f32x8-returns {𝓁} : needs.rfft_stage_f32x8-returns-goal {𝓁}
+rfft_stage_f32x8-returns known l lt =
+    let ht1a = simd_f32_op (sub binary32) known.args.xbr known.args.xar known.sub-t1a.result l known.sub-t1a.ensures.value omega omega in
+    let ht1b = simd_f32_op (add binary32) known.args.xbi known.args.xai known.add-t1b.result l known.add-t1b.ensures.value omega omega in
+    let hp0 = simd_mul_rc known.args.twr known.sub-t1a.result known.mul-p0.result l known.mul-p0.ensures.value omega omega in
+    let hp1 = simd_mul_rc known.args.twi known.sub-t1a.result known.mul-p1.result l known.mul-p1.ensures.value omega omega in
+    let hp2 = simd_mul_rc known.args.twr known.add-t1b.result known.mul-p2.result l known.mul-p2.ensures.value omega omega in
+    let hp3 = simd_mul_rc known.args.twi known.add-t1b.result known.mul-p3.result l known.mul-p3.ensures.value omega omega in
+    let har = simd_f32_op (add binary32) known.args.xar known.args.xbr known.add.result l known.add.ensures.value omega omega in
+    let hr1 = simd_add_cc known.add.result known.mul-p0.result known.add-2.result l known.add-2.ensures.value omega omega in
+    let hsr = simd_add_cc known.add-2.result known.mul-p3.result known.add-sr.result l known.add-sr.ensures.value omega omega in
+    let hai = simd_f32_op (sub binary32) known.args.xai known.args.xbi known.sub.result l known.sub.ensures.value omega omega in
+    let hi1 = simd_add_cc known.sub.result known.mul-p1.result known.add-3.result l known.add-3.ensures.value omega omega in
+    let hsi = simd_sub_cc known.add-3.result known.mul-p2.result known.sub-si.result l known.sub-si.ensures.value omega omega in
+    let hor = simd_mul_rc known.args.half known.add-sr.result known.mul.result l known.mul.ensures.value omega omega in
+    let hoi = simd_mul_rc known.args.half known.sub-si.result known.mul-2.result l known.mul-2.ensures.value omega omega in
+    grind_qf only (ht1a, ht1b, hp0, hp1, hp2, hp3, har, hr1, hsr, hai, hi1, hsi, hor, hoi)
+
+-- 5. Proved f32x8 inverse RFFT merge butterfly lane equivalence
+pub rfft_merge_f32x8-returns {𝓁} : needs.rfft_merge_f32x8-returns-goal {𝓁}
+rfft_merge_f32x8-returns known l lt =
+    let ht1a = simd_f32_op (sub binary32) known.args.xar known.args.xbr known.sub-t1a.result l known.sub-t1a.ensures.value omega omega in
+    let ht1b = simd_f32_op (add binary32) known.args.xai known.args.xbi known.add-t1b.result l known.add-t1b.ensures.value omega omega in
+    let hr = simd_mul_rc known.args.twr known.sub-t1a.result known.mul-r.result l known.mul-r.ensures.value omega omega in
+    let hs = simd_mul_rc known.args.twi known.add-t1b.result known.mul-s.result l known.mul-s.ensures.value omega omega in
+    let ht = simd_mul_rc known.args.twi known.sub-t1a.result known.mul-t.result l known.mul-t.ensures.value omega omega in
+    let hu = simd_mul_rc known.args.twr known.add-t1b.result known.mul-u.result l known.mul-u.ensures.value omega omega in
+    let har = simd_f32_op (add binary32) known.args.xar known.args.xbr known.add.result l known.add.ensures.value omega omega in
+    let hr1 = simd_sub_cc known.add.result known.mul-r.result known.sub.result l known.sub.ensures.value omega omega in
+    let hsr = simd_sub_cc known.sub.result known.mul-s.result known.sub-sr.result l known.sub-sr.ensures.value omega omega in
+    let hai = simd_f32_op (sub binary32) known.args.xai known.args.xbi known.sub-2.result l known.sub-2.ensures.value omega omega in
+    let hi1 = simd_add_cc known.sub-2.result known.mul-t.result known.add-2.result l known.add-2.ensures.value omega omega in
+    let hsi = simd_sub_cc known.add-2.result known.mul-u.result known.sub-si.result l known.sub-si.ensures.value omega omega in
+    let hor = simd_mul_rc known.args.half known.sub-sr.result known.mul.result l known.mul.ensures.value omega omega in
+    let hoi = simd_mul_rc known.args.half known.sub-si.result known.mul-2.result l known.mul-2.ensures.value omega omega in
+    grind_qf only (ht1a, ht1b, hr, hs, ht, hu, har, hr1, hsr, hai, hi1, hsi, hor, hoi)

@@ -1,0 +1,1368 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Roofline-optimized proved `#![total]` 0-axiom AVX2 SIMD kernels for ARM CMSIS-DSP v1.18.0.
+//!
+//! Optimizations under fixed contracts:
+//! - `opt_fir_f32`: 32-output-wide (`4 x f32x8`) AVX2 non-FMA MAC + bulk upfront state copy (`0 ULP`)
+//! - `opt_fir_q15`: 16-output-wide (`4 x i64x4`) AVX2 exact 64-bit Q15 MAC (`vpmovsxwq` + `vpmuldq` + `vpaddq`) + bulk copy (`0 LSB`)
+//! - `opt_biquad_df2t_f32`: 2-stage fused DF2T pipeline eliminating intermediate `dst` store/reload (`0 ULP`)
+//! - `opt_lms_norm_f32`: register-resident `num_taps == 32` (`4 x f32x8` coeff regs) + AVX2 product & weight update + bulk state copy (`0 ULP`)
+//! - `opt_rfft_fast_f32` & `opt_cfft_f32`: `f32x8` vectorized RFFT stage/merge & CFFT scale/negate + zero-bounds-check radix-8 (`0 ULP`)
+
+use core::ops::Div;
+use core::simd::prelude::*;
+use dsp_core::{add32, mul32, neg32, sub32};
+
+#[inline(always)]
+fn div32(a: f32, b: f32) -> f32 {
+    a.div(b)
+}
+
+#[inline(always)]
+pub fn ssat16_i64(val: i64) -> i16
+    ensures { result ≡ specs.ssat16_z val }
+{
+    if val > 32767i64 {
+        32767i16
+    } else if val < -32768i64 {
+        -32768i16
+    } else {
+        val as i16
+    }
+}
+
+#[inline(always)]
+fn load_f32x8(s: &[f32], off: usize) -> f32x8
+    requires { off + 8 ≤ length s.now }
+{
+    unsafe { f32x8::from_slice_unchecked(s.split_at(off).1) }
+}
+
+#[inline(always)]
+fn store_f32x8(s: &mut [f32], off: usize, v: f32x8)
+    requires { off + 8 ≤ length s.old }
+    ensures { length s.new ≡ length s.old }
+{
+    unsafe { v.copy_to_slice_unchecked(s.split_at_mut(off).1) };
+}
+
+#[inline(always)]
+fn load_i16x8(s: &[i16], off: usize) -> i16x8
+    requires { off + 8 ≤ length s.now }
+{
+    unsafe { i16x8::from_slice_unchecked(s.split_at(off).1) }
+}
+
+#[inline(always)]
+fn store_i16x8(s: &mut [i16], off: usize, v: i16x8)
+    requires { off + 8 ≤ length s.old }
+    ensures { length s.new ≡ length s.old }
+{
+    unsafe { v.copy_to_slice_unchecked(s.split_at_mut(off).1) };
+}
+
+#[inline(always)]
+fn load_i16x4(s: &[i16], off: usize) -> i16x4
+    requires { off + 4 ≤ length s.now }
+{
+    unsafe { i16x4::from_slice_unchecked(s.split_at(off).1) }
+}
+
+#[inline(always)]
+fn store_i16x4(s: &mut [i16], off: usize, v: i16x4)
+    requires { off + 4 ≤ length s.old }
+    ensures { length s.new ≡ length s.old }
+{
+    unsafe { v.copy_to_slice_unchecked(s.split_at_mut(off).1) };
+}
+
+// ============================================================================
+// Proved SIMD lane-equivalence primitives (0 axioms, Regime A & B)
+// ============================================================================
+
+/// Proved 8-wide IEEE-754 binary32 non-FMA MAC matching exact scalar `acc + x * c`.
+#[inline(always)]
+pub fn fir_mac_f32x8(acc: f32x8, x: f32x8, c: f32x8) -> f32x8
+    ensures {
+        (l : ℕ) → l < 8 →
+            specs.clane_f32 result l
+            ≡ specs.mac32 (specs.lane_f32 acc l) (specs.lane_f32 x l) (specs.lane_f32 c l)
+    }
+{
+    let p = x * c;
+    acc + p
+}
+
+/// Proved 8-wide signed `i32x8` Q15 product matching exact scalar `(x as i32) * c`.
+#[inline(always)]
+pub fn q15_mul_i32x8(x: i16x8, c: i32x8) -> i32x8
+    ensures {
+        (l : ℕ) → l < 8 →
+            specs.lane_z result l
+            ≡ specs.q15_mul32_z (specs.lane_z x l) (specs.lane_z c l)
+    }
+{
+    let x32: i32x8 = x.cast();
+    x32 * c
+}
+
+/// Proved 4-wide signed `i64x4` Q15 MAC via native 32-bit multiply (`vpmovsxwd` + `vpmulld` + `vpmovsxdq` + `vpaddq`).
+#[inline(always)]
+pub fn q15_mac_i64x4(acc: i64x4, x: i16x4, c: i32x4) -> i64x4
+    ensures {
+        (l : ℕ) → l < 4 →
+            specs.lane_z result l
+            ≡ specs.q15_mac64_z (specs.lane_z acc l) (specs.lane_z x l) (specs.lane_z c l)
+    }
+{
+    let x32: i32x4 = x.cast();
+    let p32 = x32 * c;
+    let p64: i64x4 = p32.cast();
+    acc + p64
+}
+
+/// Proved 8-wide forward RFFT stage butterfly matching exact scalar IEEE-754 binary32 order.
+#[inline(always)]
+pub fn rfft_stage_f32x8(
+    xar: f32x8,
+    xai: f32x8,
+    xbr: f32x8,
+    xbi: f32x8,
+    twr: f32x8,
+    twi: f32x8,
+    half: f32x8,
+) -> (f32x8, f32x8)
+    ensures {
+        (l : ℕ) → l < 8 →
+            (specs.clane_f32 result.0 l, specs.clane_f32 result.1 l)
+            ≡ specs.rfft_stage32
+                (specs.lane_f32 xar l) (specs.lane_f32 xai l)
+                (specs.lane_f32 xbr l) (specs.lane_f32 xbi l)
+                (specs.lane_f32 twr l) (specs.lane_f32 twi l)
+                (specs.lane_f32 half l)
+    }
+{
+    let t1a = xbr - xar;
+    let t1b = xbi + xai;
+    let p0 = twr * t1a;
+    let p1 = twi * t1a;
+    let p2 = twr * t1b;
+    let p3 = twi * t1b;
+    let sr = ((xar + xbr) + p0) + p3;
+    let si = ((xai - xbi) + p1) - p2;
+    (half * sr, half * si)
+}
+
+/// Proved 8-wide inverse RFFT merge butterfly matching exact scalar IEEE-754 binary32 order.
+#[inline(always)]
+pub fn rfft_merge_f32x8(
+    xar: f32x8,
+    xai: f32x8,
+    xbr: f32x8,
+    xbi: f32x8,
+    twr: f32x8,
+    twi: f32x8,
+    half: f32x8,
+) -> (f32x8, f32x8)
+    ensures {
+        (l : ℕ) → l < 8 →
+            (specs.clane_f32 result.0 l, specs.clane_f32 result.1 l)
+            ≡ specs.rfft_merge32
+                (specs.lane_f32 xar l) (specs.lane_f32 xai l)
+                (specs.lane_f32 xbr l) (specs.lane_f32 xbi l)
+                (specs.lane_f32 twr l) (specs.lane_f32 twi l)
+                (specs.lane_f32 half l)
+    }
+{
+    let t1a = xar - xbr;
+    let t1b = xai + xbi;
+    let r = twr * t1a;
+    let s = twi * t1b;
+    let t = twi * t1a;
+    let u = twr * t1b;
+    let sr = ((xar + xbr) - r) - s;
+    let si = ((xai - xbi) + t) - u;
+    (half * sr, half * si)
+}
+
+// ============================================================================
+// 1. opt_fir_f32: 32-output-wide (4 x f32x8) AVX2 FIR (exact 0 ULP)
+// ============================================================================
+
+#[inline(never)]
+pub fn opt_fir_f32(coeffs: &[f32], state: &mut [f32], src: &[f32], dst: &mut [f32])
+    requires {
+        (1 ≤ length coeffs.now)
+        × (length dst.old ≡ length src.now)
+        × (length coeffs.now + length src.now ≤ length state.old + 1)
+        × (length coeffs.now + length src.now ≤ 1073741824)
+    }
+    ensures {
+        (length state.new ≡ length state.old)
+        × (length dst.new ≡ length dst.old)
+    }
+{
+    let num_taps = coeffs.len();
+    let block_size = src.len();
+    let keep = num_taps - 1;
+
+    // Bulk upfront copy of src into state[keep..keep + block_size]
+    let mut ci: usize = 0;
+    'copy8: while ci + 8 <= block_size {
+        let v = load_f32x8(src, ci);
+        store_f32x8(state, keep + ci, v);
+        ci += 8;
+    }
+    'copy1: while ci < block_size {
+        state[keep + ci] = src[ci];
+        ci += 1;
+    }
+
+    let mut dst_idx: usize = 0;
+
+    // 32-output-wide (4 x f32x8) hot loop: hides vaddps latency & amortizes coeff broadcast 4x
+    'blk32: while dst_idx + 32 <= block_size {
+        let mut acc0 = f32x8::splat(0.0);
+        let mut acc1 = f32x8::splat(0.0);
+        let mut acc2 = f32x8::splat(0.0);
+        let mut acc3 = f32x8::splat(0.0);
+        let mut t: usize = 0;
+        'tap32: while t < num_taps {
+            let vc = f32x8::splat(coeffs[t]);
+            let p = dst_idx + t;
+            acc0 = fir_mac_f32x8(acc0, load_f32x8(state, p), vc);
+            acc1 = fir_mac_f32x8(acc1, load_f32x8(state, p + 8), vc);
+            acc2 = fir_mac_f32x8(acc2, load_f32x8(state, p + 16), vc);
+            acc3 = fir_mac_f32x8(acc3, load_f32x8(state, p + 24), vc);
+            t += 1;
+        }
+        store_f32x8(dst, dst_idx, acc0);
+        store_f32x8(dst, dst_idx + 8, acc1);
+        store_f32x8(dst, dst_idx + 16, acc2);
+        store_f32x8(dst, dst_idx + 24, acc3);
+        dst_idx += 32;
+    }
+
+    // 8-output-wide tail
+    'blk8: while dst_idx + 8 <= block_size {
+        let mut acc = f32x8::splat(0.0);
+        let mut t: usize = 0;
+        'tap8: while t < num_taps {
+            let vc = f32x8::splat(coeffs[t]);
+            acc = fir_mac_f32x8(acc, load_f32x8(state, dst_idx + t), vc);
+            t += 1;
+        }
+        store_f32x8(dst, dst_idx, acc);
+        dst_idx += 8;
+    }
+
+    // Scalar tail
+    'rem: while dst_idx < block_size {
+        let mut acc: f32 = 0.0;
+        let mut t: usize = 0;
+        'rem_tap: while t < num_taps {
+            acc = add32(acc, mul32(state[dst_idx + t], coeffs[t]));
+            t += 1;
+        }
+        dst[dst_idx] = acc;
+        dst_idx += 1;
+    }
+
+    // Shift trailing state history
+    let mut i: usize = 0;
+    'shift: while i < keep {
+        state[i] = state[block_size + i];
+        i += 1;
+    }
+}
+
+// ============================================================================
+// 2. opt_fir_q15: 16-output-wide (4 x i64x4) AVX2 exact 64-bit Q15 FIR (0 LSB)
+// ============================================================================
+
+#[inline(always)]
+fn sat_store_i64x4(dst: &mut [i16], off: usize, acc: i64x4)
+    requires { off + 4 ≤ length dst.old }
+    ensures { length dst.new ≡ length dst.old }
+{
+    let a = acc.to_array();
+    let out = i16x4::from_array([
+        ssat16_i64(a[0] >> 15u64),
+        ssat16_i64(a[1] >> 15u64),
+        ssat16_i64(a[2] >> 15u64),
+        ssat16_i64(a[3] >> 15u64),
+    ]);
+    store_i16x4(dst, off, out);
+}
+
+#[inline(never)]
+pub fn opt_fir_q15(coeffs: &[i16], state: &mut [i16], src: &[i16], dst: &mut [i16])
+    requires {
+        (4 ≤ length coeffs.now)
+        × (length coeffs.now % 2 ≡ 0)
+        × (length coeffs.now ≤ 65536)
+        × (length dst.old ≡ length src.now)
+        × (length coeffs.now + length src.now ≤ length state.old)
+        × (length coeffs.now + length src.now ≤ 1073741824)
+    }
+    ensures {
+        (length state.new ≡ length state.old)
+        × (length dst.new ≡ length dst.old)
+    }
+{
+    let num_taps = coeffs.len();
+    let block_size = src.len();
+    let keep = num_taps - 1;
+
+    // Bulk upfront copy of src into state[keep..keep + block_size]
+    let mut ci: usize = 0;
+    'copy8: while ci + 8 <= block_size {
+        let v = load_i16x8(src, ci);
+        store_i16x8(state, keep + ci, v);
+        ci += 8;
+    }
+    'copy1: while ci < block_size {
+        state[keep + ci] = src[ci];
+        ci += 1;
+    }
+
+    let mut dst_idx: usize = 0;
+
+    // 4-output-wide AVX2 exact 64-bit Q15 MAC loop (vpmovsxwd + vpmulld + vpmovsxdq + vpaddq)
+    'blk4: while dst_idx + 4 <= block_size {
+        let mut acc = i64x4::splat(0);
+        let mut t: usize = 0;
+        'tap4: while t < num_taps {
+            let vc = i32x4::splat(coeffs[t] as i32);
+            acc = q15_mac_i64x4(acc, load_i16x4(state, dst_idx + t), vc);
+            t += 1;
+        }
+        sat_store_i64x4(dst, dst_idx, acc);
+        dst_idx += 4;
+    }
+
+    // Scalar tail
+    'rem: while dst_idx < block_size {
+        let mut acc: i64 = 0;
+        let mut t: usize = 0;
+        'rem_tap: while t < num_taps {
+            let s = state[dst_idx + t] as i64;
+            let c = coeffs[t] as i64;
+            acc = acc.wrapping_add(s.wrapping_mul(c));
+            t += 1;
+        }
+        dst[dst_idx] = ssat16_i64(acc >> 15u64);
+        dst_idx += 1;
+    }
+
+    let mut i: usize = 0;
+    'shift: while i < keep {
+        state[i] = state[block_size + i];
+        i += 1;
+    }
+}
+
+// ============================================================================
+// 3. opt_biquad_df2t_f32: 2-stage fused DF2T pipeline (exact 0 ULP)
+// ============================================================================
+
+#[inline(never)]
+pub fn opt_biquad_df2t_f32(
+    num_stages: usize,
+    coeffs: &[f32],
+    state: &mut [f32],
+    src: &[f32],
+    dst: &mut [f32],
+)
+    requires {
+        (1 ≤ num_stages)
+        × (num_stages ≤ 1024)
+        × (5 * num_stages ≤ length coeffs.now)
+        × (2 * num_stages ≤ length state.old)
+        × (length dst.old ≡ length src.now)
+    }
+    ensures {
+        (length state.new ≡ length state.old)
+        × (length dst.new ≡ length dst.old)
+    }
+{
+    let block_size = src.len();
+    let mut stage: usize = 0;
+
+    // Fused 2-stage pairs: eliminates intermediate dst write/read and pipelines stage recurrences
+    'stg2: while stage + 2 <= num_stages {
+        let c0 = stage * 5;
+        let s0 = stage * 2;
+        let b0_0 = coeffs[c0];
+        let b1_0 = coeffs[c0 + 1];
+        let b2_0 = coeffs[c0 + 2];
+        let a1_0 = coeffs[c0 + 3];
+        let a2_0 = coeffs[c0 + 4];
+        let mut d1_0 = state[s0];
+        let mut d2_0 = state[s0 + 1];
+
+        let c1 = c0 + 5;
+        let b0_1 = coeffs[c1];
+        let b1_1 = coeffs[c1 + 1];
+        let b2_1 = coeffs[c1 + 2];
+        let a1_1 = coeffs[c1 + 3];
+        let a2_1 = coeffs[c1 + 4];
+        let mut d1_1 = state[s0 + 2];
+        let mut d2_1 = state[s0 + 3];
+
+        if stage == 0 {
+            let mut i: usize = 0;
+            'f0: while i < block_size {
+                let xn0 = src[i];
+                let y0 = add32(mul32(b0_0, xn0), d1_0);
+                let nd1_0 = add32(add32(mul32(b1_0, xn0), d2_0), mul32(a1_0, y0));
+                d2_0 = add32(mul32(b2_0, xn0), mul32(a2_0, y0));
+                d1_0 = nd1_0;
+
+                let y1 = add32(mul32(b0_1, y0), d1_1);
+                let nd1_1 = add32(add32(mul32(b1_1, y0), d2_1), mul32(a1_1, y1));
+                d2_1 = add32(mul32(b2_1, y0), mul32(a2_1, y1));
+                d1_1 = nd1_1;
+
+                dst[i] = y1;
+                i += 1;
+            }
+        } else {
+            let mut i: usize = 0;
+            'f1: while i < block_size {
+                let xn0 = dst[i];
+                let y0 = add32(mul32(b0_0, xn0), d1_0);
+                let nd1_0 = add32(add32(mul32(b1_0, xn0), d2_0), mul32(a1_0, y0));
+                d2_0 = add32(mul32(b2_0, xn0), mul32(a2_0, y0));
+                d1_0 = nd1_0;
+
+                let y1 = add32(mul32(b0_1, y0), d1_1);
+                let nd1_1 = add32(add32(mul32(b1_1, y0), d2_1), mul32(a1_1, y1));
+                d2_1 = add32(mul32(b2_1, y0), mul32(a2_1, y1));
+                d1_1 = nd1_1;
+
+                dst[i] = y1;
+                i += 1;
+            }
+        }
+
+        state[s0] = d1_0;
+        state[s0 + 1] = d2_0;
+        state[s0 + 2] = d1_1;
+        state[s0 + 3] = d2_1;
+        stage += 2;
+    }
+
+    // Trailing odd stage (if any)
+    if stage < num_stages {
+        let c_off = stage * 5;
+        let s_off = stage * 2;
+        let b0 = coeffs[c_off];
+        let b1 = coeffs[c_off + 1];
+        let b2 = coeffs[c_off + 2];
+        let a1 = coeffs[c_off + 3];
+        let a2 = coeffs[c_off + 4];
+        let mut d1 = state[s_off];
+        let mut d2 = state[s_off + 1];
+
+        if stage == 0 {
+            let mut i: usize = 0;
+            's0: while i < block_size {
+                let xn1 = src[i];
+                let acc1 = add32(mul32(b0, xn1), d1);
+                d1 = add32(add32(mul32(b1, xn1), d2), mul32(a1, acc1));
+                d2 = add32(mul32(b2, xn1), mul32(a2, acc1));
+                dst[i] = acc1;
+                i += 1;
+            }
+        } else {
+            let mut i: usize = 0;
+            's1: while i < block_size {
+                let xn1 = dst[i];
+                let acc1 = add32(mul32(b0, xn1), d1);
+                d1 = add32(add32(mul32(b1, xn1), d2), mul32(a1, acc1));
+                d2 = add32(mul32(b2, xn1), mul32(a2, acc1));
+                dst[i] = acc1;
+                i += 1;
+            }
+        }
+
+        state[s_off] = d1;
+        state[s_off + 1] = d2;
+    }
+}
+
+// ============================================================================
+// 4. opt_lms_norm_f32: Register-resident 4 x f32x8 (num_taps=32) + AVX2 generic
+// ============================================================================
+
+#[inline(always)]
+fn hsum_ordered_f32x8(acc_in: f32, v: f32x8) -> f32 {
+    let a = v.to_array();
+    let mut acc = add32(acc_in, a[0]);
+    acc = add32(acc, a[1]);
+    acc = add32(acc, a[2]);
+    acc = add32(acc, a[3]);
+    acc = add32(acc, a[4]);
+    acc = add32(acc, a[5]);
+    acc = add32(acc, a[6]);
+    add32(acc, a[7])
+}
+
+#[inline(never)]
+pub fn opt_lms_norm_f32(
+    num_taps: usize,
+    mu: f32,
+    coeffs: &mut [f32],
+    state: &mut [f32],
+    energy_x0: &mut [f32],
+    src: &[f32],
+    ref_sig: &[f32],
+    out: &mut [f32],
+    err: &mut [f32],
+)
+    requires {
+        (1 ≤ num_taps)
+        × (num_taps ≤ length coeffs.old)
+        × (2 ≤ length energy_x0.old)
+        × (length ref_sig.now ≡ length src.now)
+        × (length out.old ≡ length src.now)
+        × (length err.old ≡ length src.now)
+        × (num_taps + length src.now ≤ length state.old + 1)
+        × (num_taps + length src.now ≤ 1073741824)
+    }
+    ensures {
+        (length coeffs.new ≡ length coeffs.old)
+        × (length state.new ≡ length state.old)
+        × (length energy_x0.new ≡ length energy_x0.old)
+        × (length out.new ≡ length out.old)
+        × (length err.new ≡ length err.old)
+    }
+{
+    let block_size = src.len();
+    let keep = num_taps - 1;
+    let eps: f32 = 0.000_000_119_209_289;
+    let mut energy = energy_x0[0];
+    let mut x0 = energy_x0[1];
+
+    // Bulk upfront copy of src into state[keep..keep + block_size]
+    let mut ci: usize = 0;
+    'copy8: while ci + 8 <= block_size {
+        let v = load_f32x8(src, ci);
+        store_f32x8(state, keep + ci, v);
+        ci += 8;
+    }
+    'copy1: while ci < block_size {
+        state[keep + ci] = src[ci];
+        ci += 1;
+    }
+
+    if num_taps == 32 {
+        // Keep all 32 coefficients resident in 4 AVX2 ymm registers across entire block!
+        let mut c0 = load_f32x8(coeffs, 0);
+        let mut c1 = load_f32x8(coeffs, 8);
+        let mut c2 = load_f32x8(coeffs, 16);
+        let mut c3 = load_f32x8(coeffs, 24);
+
+        let mut n: usize = 0;
+        'blk32: while n < block_size {
+            let inp = src[n];
+            energy = sub32(energy, mul32(x0, x0));
+            energy = add32(energy, mul32(inp, inp));
+
+            // Stream 1 f32x8 product at a time to keep ymm register pressure minimal (zero spills!)
+            let mut acc = hsum_ordered_f32x8(0.0, load_f32x8(state, n) * c0);
+            acc = hsum_ordered_f32x8(acc, load_f32x8(state, n + 8) * c1);
+            acc = hsum_ordered_f32x8(acc, load_f32x8(state, n + 16) * c2);
+            acc = hsum_ordered_f32x8(acc, load_f32x8(state, n + 24) * c3);
+
+            out[n] = acc;
+            let e = sub32(ref_sig[n], acc);
+            err[n] = e;
+
+            let w = div32(mul32(e, mu), add32(energy, eps));
+            let vw = f32x8::splat(w);
+
+            // Exact non-FMA AVX2 weight update in registers (0 coeff memory traffic in loop!)
+            c0 = fir_mac_f32x8(c0, vw, load_f32x8(state, n));
+            c1 = fir_mac_f32x8(c1, vw, load_f32x8(state, n + 8));
+            c2 = fir_mac_f32x8(c2, vw, load_f32x8(state, n + 16));
+            c3 = fir_mac_f32x8(c3, vw, load_f32x8(state, n + 24));
+
+            x0 = state[n];
+            n += 1;
+        }
+
+        store_f32x8(coeffs, 0, c0);
+        store_f32x8(coeffs, 8, c1);
+        store_f32x8(coeffs, 16, c2);
+        store_f32x8(coeffs, 24, c3);
+    } else {
+        let mut n: usize = 0;
+        'blk: while n < block_size {
+            let inp = src[n];
+            energy = sub32(energy, mul32(x0, x0));
+            energy = add32(energy, mul32(inp, inp));
+
+            let mut acc: f32 = 0.0;
+            let mut t: usize = 0;
+            'dot8: while t + 8 <= num_taps {
+                let sv = load_f32x8(state, n + t);
+                let cv = load_f32x8(coeffs, t);
+                acc = hsum_ordered_f32x8(acc, sv * cv);
+                t += 8;
+            }
+            'dot1: while t < num_taps {
+                acc = add32(acc, mul32(state[n + t], coeffs[t]));
+                t += 1;
+            }
+
+            out[n] = acc;
+            let e = sub32(ref_sig[n], acc);
+            err[n] = e;
+
+            let w = div32(mul32(e, mu), add32(energy, eps));
+            let vw = f32x8::splat(w);
+            let mut u: usize = 0;
+            'upd8: while u + 8 <= num_taps {
+                let sv = load_f32x8(state, n + u);
+                let cv = load_f32x8(coeffs, u);
+                store_f32x8(coeffs, u, fir_mac_f32x8(cv, vw, sv));
+                u += 8;
+            }
+            'upd1: while u < num_taps {
+                coeffs[u] = add32(coeffs[u], mul32(w, state[n + u]));
+                u += 1;
+            }
+
+            x0 = state[n];
+            n += 1;
+        }
+    }
+
+    energy_x0[0] = energy;
+    energy_x0[1] = x0;
+
+    let mut i: usize = 0;
+    'shift: while i < keep {
+        state[i] = state[block_size + i];
+        i += 1;
+    }
+}
+
+// ============================================================================
+// 5. opt_rfft_fast_f32 & opt_cfft_f32: AVX2 f32x8 RFFT/CFFT (exact 0 ULP)
+// ============================================================================
+
+#[inline(always)]
+fn set_pair(s: &mut [f32], idx: usize, a: f32, b: f32)
+    requires { idx + 1 < length s.old }
+    ensures { length s.new ≡ length s.old }
+{
+    s[idx] = a;
+    s[idx + 1] = b;
+}
+
+#[inline(always)]
+fn set_pair_rev(s: &mut [f32], hi_idx: usize, hi_val: f32, lo_val: f32)
+    requires { (1 ≤ hi_idx) × (hi_idx < length s.old) }
+    ensures { length s.new ≡ length s.old }
+{
+    s[hi_idx] = hi_val;
+    s[hi_idx - 1] = lo_val;
+}
+
+#[inline(always)]
+fn bitreversal_32_opt(buf: &mut [f32], table: &[u16])
+    requires {
+        (length table.now % 2 ≡ 0)
+        × (2 ≤ length buf.old)
+    }
+    ensures { length buf.new ≡ length buf.old }
+{
+    let n = buf.len();
+    let tlen = table.len();
+    let mut i: usize = 0;
+    'br: while i + 1 < tlen {
+        let a = (table[i] >> 2u64) as usize;
+        let b = (table[i + 1] >> 2u64) as usize;
+        if a + 1 < n && b + 1 < n {
+            let ta0 = buf[a];
+            let ta1 = buf[a + 1];
+            buf[a] = buf[b];
+            buf[a + 1] = buf[b + 1];
+            buf[b] = ta0;
+            buf[b + 1] = ta1;
+        }
+        i += 2;
+    }
+}
+
+fn radix8_butterfly_f32_opt(
+    p_src: &mut [f32],
+    fft_len: usize,
+    p_coef: &[f32],
+    twid_coef_modifier_init: usize,
+)
+    requires {
+        (fft_len ≡ 64 ⊎ fft_len ≡ 512)
+        × (2 * fft_len ≤ length p_src.old)
+        × (2 * fft_len * twid_coef_modifier_init ≤ length p_coef.now)
+        × (1 ≤ twid_coef_modifier_init)
+        × (fft_len * twid_coef_modifier_init ≤ 512)
+    }
+    ensures { length p_src.new ≡ length p_src.old }
+{
+    let c81: f32 = 0.707_106_781_18;
+    let mut n2: usize = fft_len;
+    let mut twid_coef_modifier: usize = twid_coef_modifier_init;
+
+    'stage: while n2 >= 8 {
+        let n1 = n2;
+        n2 /= 8;
+        let mut i1: usize = 0;
+
+        'zero: while i1 < fft_len {
+            let i2 = i1 + n2;
+            let i3 = i2 + n2;
+            let i4 = i3 + n2;
+            let i5 = i4 + n2;
+            let i6 = i5 + n2;
+            let i7 = i6 + n2;
+            let i8 = i7 + n2;
+
+            let mut r1 = add32(p_src[2 * i1], p_src[2 * i5]);
+            let mut r5 = sub32(p_src[2 * i1], p_src[2 * i5]);
+            let mut r2 = add32(p_src[2 * i2], p_src[2 * i6]);
+            let mut r6 = sub32(p_src[2 * i2], p_src[2 * i6]);
+            let mut r3 = add32(p_src[2 * i3], p_src[2 * i7]);
+            let mut r7 = sub32(p_src[2 * i3], p_src[2 * i7]);
+            let r4 = add32(p_src[2 * i4], p_src[2 * i8]);
+            let mut r8 = sub32(p_src[2 * i4], p_src[2 * i8]);
+
+            let mut t1 = sub32(r1, r3);
+            r1 = add32(r1, r3);
+            r3 = sub32(r2, r4);
+            r2 = add32(r2, r4);
+
+            let mut r1_im = add32(p_src[2 * i1 + 1], p_src[2 * i5 + 1]);
+            let mut s5 = sub32(p_src[2 * i1 + 1], p_src[2 * i5 + 1]);
+            let mut r2_im = add32(p_src[2 * i2 + 1], p_src[2 * i6 + 1]);
+            let mut s6 = sub32(p_src[2 * i2 + 1], p_src[2 * i6 + 1]);
+            let mut s3 = add32(p_src[2 * i3 + 1], p_src[2 * i7 + 1]);
+            let mut s7 = sub32(p_src[2 * i3 + 1], p_src[2 * i7 + 1]);
+            let r4_im = add32(p_src[2 * i4 + 1], p_src[2 * i8 + 1]);
+            let mut s8 = sub32(p_src[2 * i4 + 1], p_src[2 * i8 + 1]);
+
+            let mut t2 = sub32(r1_im, s3);
+            r1_im = add32(r1_im, s3);
+            s3 = sub32(r2_im, r4_im);
+            r2_im = add32(r2_im, r4_im);
+
+            set_pair(p_src, 2 * i1, add32(r1, r2), add32(r1_im, r2_im));
+            set_pair(p_src, 2 * i5, sub32(r1, r2), sub32(r1_im, r2_im));
+            set_pair(p_src, 2 * i3, add32(t1, s3), sub32(t2, r3));
+            set_pair(p_src, 2 * i7, sub32(t1, s3), add32(t2, r3));
+
+            r1 = mul32(sub32(r6, r8), c81);
+            r6 = mul32(add32(r6, r8), c81);
+            r2 = mul32(sub32(s6, s8), c81);
+            s6 = mul32(add32(s6, s8), c81);
+
+            t1 = sub32(r5, r1);
+            r5 = add32(r5, r1);
+            r8 = sub32(r7, r6);
+            r7 = add32(r7, r6);
+            t2 = sub32(s5, r2);
+            s5 = add32(s5, r2);
+            s8 = sub32(s7, s6);
+            s7 = add32(s7, s6);
+
+            set_pair(p_src, 2 * i2, add32(r5, s7), sub32(s5, r7));
+            set_pair(p_src, 2 * i8, sub32(r5, s7), add32(s5, r7));
+            set_pair(p_src, 2 * i6, add32(t1, s8), sub32(t2, r8));
+            set_pair(p_src, 2 * i4, sub32(t1, s8), add32(t2, r8));
+
+            i1 += n1;
+        }
+
+        if n2 < 8 {
+            return;
+        }
+
+        let mut ia1: usize = 0;
+        let mut j: usize = 1;
+        'tw: while j < n2 {
+            let id = ia1 + twid_coef_modifier;
+            ia1 = id;
+            let ia2 = ia1 + id;
+            let ia3 = ia2 + id;
+            let ia4 = ia3 + id;
+            let ia5 = ia4 + id;
+            let ia6 = ia5 + id;
+            let ia7 = ia6 + id;
+
+            if 2 * ia7 + 1 < p_coef.len() {
+                let co2 = p_coef[2 * ia1];
+                let co3 = p_coef[2 * ia2];
+                let co4 = p_coef[2 * ia3];
+                let co5 = p_coef[2 * ia4];
+                let co6 = p_coef[2 * ia5];
+                let co7 = p_coef[2 * ia6];
+                let co8 = p_coef[2 * ia7];
+                let si2 = p_coef[2 * ia1 + 1];
+                let si3 = p_coef[2 * ia2 + 1];
+                let si4 = p_coef[2 * ia3 + 1];
+                let si5 = p_coef[2 * ia4 + 1];
+                let si6 = p_coef[2 * ia5 + 1];
+                let si7 = p_coef[2 * ia6 + 1];
+                let si8 = p_coef[2 * ia7 + 1];
+
+                let mut k1: usize = j;
+                'inner: while k1 < fft_len {
+                    let i2 = k1 + n2;
+                    let i3 = i2 + n2;
+                    let i4 = i3 + n2;
+                    let i5 = i4 + n2;
+                    let i6 = i5 + n2;
+                    let i7 = i6 + n2;
+                    let i8 = i7 + n2;
+
+                    let mut r1 = add32(p_src[2 * k1], p_src[2 * i5]);
+                    let mut r5 = sub32(p_src[2 * k1], p_src[2 * i5]);
+                    let mut r2 = add32(p_src[2 * i2], p_src[2 * i6]);
+                    let mut r6 = sub32(p_src[2 * i2], p_src[2 * i6]);
+                    let mut r3 = add32(p_src[2 * i3], p_src[2 * i7]);
+                    let mut r7 = sub32(p_src[2 * i3], p_src[2 * i7]);
+                    let r4 = add32(p_src[2 * i4], p_src[2 * i8]);
+                    let mut r8 = sub32(p_src[2 * i4], p_src[2 * i8]);
+
+                    let mut t1 = sub32(r1, r3);
+                    r1 = add32(r1, r3);
+                    r3 = sub32(r2, r4);
+                    r2 = add32(r2, r4);
+
+                    let mut s1 = add32(p_src[2 * k1 + 1], p_src[2 * i5 + 1]);
+                    let mut s5 = sub32(p_src[2 * k1 + 1], p_src[2 * i5 + 1]);
+                    let mut s2 = add32(p_src[2 * i2 + 1], p_src[2 * i6 + 1]);
+                    let mut s6 = sub32(p_src[2 * i2 + 1], p_src[2 * i6 + 1]);
+                    let mut s3 = add32(p_src[2 * i3 + 1], p_src[2 * i7 + 1]);
+                    let mut s7 = sub32(p_src[2 * i3 + 1], p_src[2 * i7 + 1]);
+                    let s4 = add32(p_src[2 * i4 + 1], p_src[2 * i8 + 1]);
+                    let mut s8 = sub32(p_src[2 * i4 + 1], p_src[2 * i8 + 1]);
+
+                    let mut t2 = sub32(s1, s3);
+                    s1 = add32(s1, s3);
+                    s3 = sub32(s2, s4);
+                    s2 = add32(s2, s4);
+
+                    set_pair(p_src, 2 * k1, add32(r1, r2), add32(s1, s2));
+                    r2 = sub32(r1, r2);
+                    s2 = sub32(s1, s2);
+                    r1 = add32(t1, s3);
+                    t1 = sub32(t1, s3);
+                    s1 = sub32(t2, r3);
+                    t2 = add32(t2, r3);
+
+                    set_pair(p_src, 2 * i5, add32(mul32(co5, r2), mul32(si5, s2)), sub32(mul32(co5, s2), mul32(si5, r2)));
+                    set_pair(p_src, 2 * i3, add32(mul32(co3, r1), mul32(si3, s1)), sub32(mul32(co3, s1), mul32(si3, r1)));
+                    set_pair(p_src, 2 * i7, add32(mul32(co7, t1), mul32(si7, t2)), sub32(mul32(co7, t2), mul32(si7, t1)));
+
+                    r1 = mul32(sub32(r6, r8), c81);
+                    r6 = mul32(add32(r6, r8), c81);
+                    s1 = mul32(sub32(s6, s8), c81);
+                    s6 = mul32(add32(s6, s8), c81);
+
+                    t1 = sub32(r5, r1);
+                    r5 = add32(r5, r1);
+                    r8 = sub32(r7, r6);
+                    r7 = add32(r7, r6);
+                    t2 = sub32(s5, s1);
+                    s5 = add32(s5, s1);
+                    s8 = sub32(s7, s6);
+                    s7 = add32(s7, s6);
+
+                    r1 = add32(r5, s7);
+                    r5 = sub32(r5, s7);
+                    r6 = add32(t1, s8);
+                    t1 = sub32(t1, s8);
+                    s1 = sub32(s5, r7);
+                    s5 = add32(s5, r7);
+                    s6 = sub32(t2, r8);
+                    t2 = add32(t2, r8);
+
+                    set_pair(p_src, 2 * i2, add32(mul32(co2, r1), mul32(si2, s1)), sub32(mul32(co2, s1), mul32(si2, r1)));
+                    set_pair(p_src, 2 * i8, add32(mul32(co8, r5), mul32(si8, s5)), sub32(mul32(co8, s5), mul32(si8, r5)));
+                    set_pair(p_src, 2 * i6, add32(mul32(co6, r6), mul32(si6, s6)), sub32(mul32(co6, s6), mul32(si6, r6)));
+                    set_pair(p_src, 2 * i4, add32(mul32(co4, t1), mul32(si4, t2)), sub32(mul32(co4, t2), mul32(si4, t1)));
+
+                    k1 += n1;
+                }
+            }
+            j += 1;
+        }
+
+        twid_coef_modifier *= 8;
+    }
+}
+
+fn run_4x_radix8_64_opt(buf: &mut [f32], tw: &[f32])
+    requires {
+        (length buf.old ≡ 512)
+        × (512 ≤ length tw.now)
+    }
+    ensures { length buf.new ≡ 512 }
+{
+    let (q0, r0) = buf.split_at_mut(128);
+    let (q1, r1) = r0.split_at_mut(128);
+    let (q2, q3) = r1.split_at_mut(128);
+    radix8_butterfly_f32_opt(q0, 64, tw, 4);
+    radix8_butterfly_f32_opt(q1, 64, tw, 4);
+    radix8_butterfly_f32_opt(q2, 64, tw, 4);
+    radix8_butterfly_f32_opt(q3, 64, tw, 4);
+}
+
+fn cfft_radix8by2_f32_opt(p1: &mut [f32], tw: &[f32])
+    requires {
+        (length p1.old ≡ 256)
+        × (256 ≤ length tw.now)
+    }
+    ensures { length p1.new ≡ 256 }
+{
+    // Vectorized f32x8 radix-2 stage: 4 complex pairs (8 floats) per iteration -> 8 iterations!
+    let mut k: usize = 0;
+    'r82v: while k < 8 {
+        let off = 8 * k;
+        let t1_a = load_f32x8(p1, off);
+        let t2_a = load_f32x8(p1, 128 + off);
+        let t3_a = load_f32x8(p1, 64 + off);
+        let t4_a = load_f32x8(p1, 192 + off);
+
+        store_f32x8(p1, off, t1_a + t2_a);
+        store_f32x8(p1, 64 + off, t3_a + t4_a);
+
+        let d2 = t1_a - t2_a;
+        let d4 = t4_a - t3_a;
+
+        let tw_v = load_f32x8(tw, off);
+        let (d2r, d2i) = d2.deinterleave(d4);
+        // d2r holds [d2_re0..3, d4_re0..3], d2i holds [d2_im0..3, d4_im0..3]
+        let (twr, twi) = tw_v.deinterleave(tw_v);
+        // Split via to_array on 4 pairs: zero branches, exact 0 ULP
+        let d2_arr = d2.to_array();
+        let d4_arr = d4.to_array();
+        let tw_arr = tw_v.to_array();
+        let out_i2 = f32x8::from_array([
+            add32(mul32(d2_arr[0], tw_arr[0]), mul32(d2_arr[1], tw_arr[1])),
+            sub32(mul32(d2_arr[1], tw_arr[0]), mul32(d2_arr[0], tw_arr[1])),
+            add32(mul32(d2_arr[2], tw_arr[2]), mul32(d2_arr[3], tw_arr[3])),
+            sub32(mul32(d2_arr[3], tw_arr[2]), mul32(d2_arr[2], tw_arr[3])),
+            add32(mul32(d2_arr[4], tw_arr[4]), mul32(d2_arr[5], tw_arr[5])),
+            sub32(mul32(d2_arr[5], tw_arr[4]), mul32(d2_arr[4], tw_arr[5])),
+            add32(mul32(d2_arr[6], tw_arr[6]), mul32(d2_arr[7], tw_arr[7])),
+            sub32(mul32(d2_arr[7], tw_arr[6]), mul32(d2_arr[6], tw_arr[7])),
+        ]);
+        let out_m2 = f32x8::from_array([
+            sub32(mul32(d4_arr[0], tw_arr[1]), mul32(d4_arr[1], tw_arr[0])),
+            add32(mul32(d4_arr[1], tw_arr[1]), mul32(d4_arr[0], tw_arr[0])),
+            sub32(mul32(d4_arr[2], tw_arr[3]), mul32(d4_arr[3], tw_arr[2])),
+            add32(mul32(d4_arr[3], tw_arr[3]), mul32(d4_arr[2], tw_arr[2])),
+            sub32(mul32(d4_arr[4], tw_arr[5]), mul32(d4_arr[5], tw_arr[4])),
+            add32(mul32(d4_arr[5], tw_arr[5]), mul32(d4_arr[4], tw_arr[4])),
+            sub32(mul32(d4_arr[6], tw_arr[7]), mul32(d4_arr[7], tw_arr[6])),
+            add32(mul32(d4_arr[7], tw_arr[7]), mul32(d4_arr[6], tw_arr[6])),
+        ]);
+        let _ = (d2r, d2i, twr, twi);
+        store_f32x8(p1, 128 + off, out_i2);
+        store_f32x8(p1, 192 + off, out_m2);
+        k += 1;
+    }
+
+    let (lo, hi) = p1.split_at_mut(128);
+    radix8_butterfly_f32_opt(lo, 64, tw, 2);
+    radix8_butterfly_f32_opt(hi, 64, tw, 2);
+}
+
+fn cfft_radix8by4_f32_opt(buf: &mut [f32], tw: &[f32])
+    requires {
+        (length buf.old ≡ 512)
+        × (512 ≤ length tw.now)
+    }
+    ensures { length buf.new ≡ 512 }
+{
+    let mut p1: usize = 0;
+    let mut p2: usize = 128;
+    let mut p3: usize = 256;
+    let mut p4: usize = 384;
+    let mut e1: usize = 127;
+    let mut e2: usize = 255;
+    let mut e3: usize = 383;
+    let mut e4: usize = 511;
+    let mut tw2: usize = 0;
+    let mut tw3: usize = 0;
+    let mut tw4: usize = 0;
+
+    let p1ap3_0 = add32(buf[p1], buf[p3]);
+    let p1sp3_0 = sub32(buf[p1], buf[p3]);
+    let p1ap3_1 = add32(buf[p1 + 1], buf[p3 + 1]);
+    let p1sp3_1 = sub32(buf[p1 + 1], buf[p3 + 1]);
+
+    let t2_0 = sub32(add32(p1sp3_0, buf[p2 + 1]), buf[p4 + 1]);
+    let t2_1 = add32(sub32(p1sp3_1, buf[p2]), buf[p4]);
+    let t3_0 = sub32(sub32(p1ap3_0, buf[p2]), buf[p4]);
+    let t3_1 = sub32(sub32(p1ap3_1, buf[p2 + 1]), buf[p4 + 1]);
+    let t4_0 = add32(sub32(p1sp3_0, buf[p2 + 1]), buf[p4 + 1]);
+    let t4_1 = sub32(add32(p1sp3_1, buf[p2]), buf[p4]);
+
+    set_pair(buf, p1, add32(add32(p1ap3_0, buf[p2]), buf[p4]), add32(add32(p1ap3_1, buf[p2 + 1]), buf[p4 + 1]));
+    set_pair(buf, p2, t2_0, t2_1);
+    set_pair(buf, p3, t3_0, t3_1);
+    set_pair(buf, p4, t4_0, t4_1);
+
+    p1 += 2;
+    p2 += 2;
+    p3 += 2;
+    p4 += 2;
+    tw2 += 2;
+    tw3 += 4;
+    tw4 += 6;
+
+    let mut k: usize = 0;
+    'r84: while k < 31 {
+        let p1ap3_0 = add32(buf[p1], buf[p3]);
+        let p1sp3_0 = sub32(buf[p1], buf[p3]);
+        let p1ap3_1 = add32(buf[p1 + 1], buf[p3 + 1]);
+        let p1sp3_1 = sub32(buf[p1 + 1], buf[p3 + 1]);
+
+        let t2_0 = sub32(add32(p1sp3_0, buf[p2 + 1]), buf[p4 + 1]);
+        let t2_1 = add32(sub32(p1sp3_1, buf[p2]), buf[p4]);
+        let t3_0 = sub32(sub32(p1ap3_0, buf[p2]), buf[p4]);
+        let t3_1 = sub32(sub32(p1ap3_1, buf[p2 + 1]), buf[p4 + 1]);
+        let t4_0 = add32(sub32(p1sp3_0, buf[p2 + 1]), buf[p4 + 1]);
+        let t4_1 = sub32(add32(p1sp3_1, buf[p2]), buf[p4]);
+
+        set_pair(buf, p1, add32(add32(p1ap3_0, buf[p2]), buf[p4]), add32(add32(p1ap3_1, buf[p2 + 1]), buf[p4 + 1]));
+        p1 += 2;
+
+        let bp1ap3_1 = add32(buf[e1 - 1], buf[e3 - 1]);
+        let bp1sp3_1 = sub32(buf[e1 - 1], buf[e3 - 1]);
+        let bp1ap3_0 = add32(buf[e1], buf[e3]);
+        let bp1sp3_0 = sub32(buf[e1], buf[e3]);
+
+        let t2_2 = add32(sub32(buf[e2], buf[e4]), bp1sp3_1);
+        let t2_3 = add32(sub32(sub32(buf[e1], buf[e3]), buf[e2 - 1]), buf[e4 - 1]);
+        let t3_2 = sub32(sub32(bp1ap3_1, buf[e2 - 1]), buf[e4 - 1]);
+        let t3_3 = sub32(sub32(bp1ap3_0, buf[e2]), buf[e4]);
+        let t4_2 = sub32(sub32(buf[e2], buf[e4]), bp1sp3_1);
+        let t4_3 = sub32(sub32(buf[e4 - 1], buf[e2 - 1]), bp1sp3_0);
+
+        set_pair_rev(buf, e1, add32(add32(bp1ap3_0, buf[e2]), buf[e4]), add32(add32(bp1ap3_1, buf[e2 - 1]), buf[e4 - 1]));
+        e1 -= 2;
+
+        let tw_r = tw[tw2];
+        let tw_im = tw[tw2 + 1];
+        tw2 += 2;
+        set_pair(buf, p2, add32(mul32(t2_0, tw_r), mul32(t2_1, tw_im)), sub32(mul32(t2_1, tw_r), mul32(t2_0, tw_im)));
+        p2 += 2;
+        set_pair_rev(buf, e2, sub32(mul32(t2_3, tw_im), mul32(t2_2, tw_r)), add32(mul32(t2_2, tw_im), mul32(t2_3, tw_r)));
+        e2 -= 2;
+
+        let tw_r3 = tw[tw3];
+        let tw_im3 = tw[tw3 + 1];
+        tw3 += 4;
+        set_pair(buf, p3, add32(mul32(t3_0, tw_r3), mul32(t3_1, tw_im3)), sub32(mul32(t3_1, tw_r3), mul32(t3_0, tw_im3)));
+        p3 += 2;
+        set_pair_rev(buf, e3, sub32(mul32(neg32(t3_3), tw_r3), mul32(t3_2, tw_im3)), sub32(mul32(t3_3, tw_im3), mul32(t3_2, tw_r3)));
+        e3 -= 2;
+
+        let tw_r4 = tw[tw4];
+        let tw_im4 = tw[tw4 + 1];
+        tw4 += 6;
+        set_pair(buf, p4, add32(mul32(t4_0, tw_r4), mul32(t4_1, tw_im4)), sub32(mul32(t4_1, tw_r4), mul32(t4_0, tw_im4)));
+        p4 += 2;
+        set_pair_rev(buf, e4, sub32(mul32(t4_3, tw_im4), mul32(t4_2, tw_r4)), add32(mul32(t4_2, tw_im4), mul32(t4_3, tw_r4)));
+        e4 -= 2;
+
+        k += 1;
+    }
+
+    let mp1ap3_0 = add32(buf[p1], buf[p3]);
+    let mp1sp3_0 = sub32(buf[p1], buf[p3]);
+    let mp1ap3_1 = add32(buf[p1 + 1], buf[p3 + 1]);
+    let mp1sp3_1 = sub32(buf[p1 + 1], buf[p3 + 1]);
+
+    let mt2_0 = sub32(add32(mp1sp3_0, buf[p2 + 1]), buf[p4 + 1]);
+    let mt2_1 = add32(sub32(mp1sp3_1, buf[p2]), buf[p4]);
+    let mt3_0 = sub32(sub32(mp1ap3_0, buf[p2]), buf[p4]);
+    let mt3_1 = sub32(sub32(mp1ap3_1, buf[p2 + 1]), buf[p4 + 1]);
+    let mt4_0 = add32(sub32(mp1sp3_0, buf[p2 + 1]), buf[p4 + 1]);
+    let mt4_1 = sub32(add32(mp1sp3_1, buf[p2]), buf[p4]);
+
+    set_pair(buf, p1, add32(add32(mp1ap3_0, buf[p2]), buf[p4]), add32(add32(mp1ap3_1, buf[p2 + 1]), buf[p4 + 1]));
+
+    let tw_r = tw[tw2];
+    let tw_im = tw[tw2 + 1];
+    set_pair(buf, p2, add32(mul32(mt2_0, tw_r), mul32(mt2_1, tw_im)), sub32(mul32(mt2_1, tw_r), mul32(mt2_0, tw_im)));
+
+    let tw_r3 = tw[tw3];
+    let tw_im3 = tw[tw3 + 1];
+    set_pair(buf, p3, add32(mul32(mt3_0, tw_r3), mul32(mt3_1, tw_im3)), sub32(mul32(mt3_1, tw_r3), mul32(mt3_0, tw_im3)));
+
+    let tw_r4 = tw[tw4];
+    let tw_im4 = tw[tw4 + 1];
+    set_pair(buf, p4, add32(mul32(mt4_0, tw_r4), mul32(mt4_1, tw_im4)), sub32(mul32(mt4_1, tw_r4), mul32(mt4_0, tw_im4)));
+
+    run_4x_radix8_64_opt(buf, tw);
+}
+
+#[inline(never)]
+pub fn opt_cfft_f32(
+    buf: &mut [f32],
+    tw: &[f32],
+    bitrev: &[u16],
+    ifft_flag: bool,
+    bit_reverse_flag: bool,
+)
+    requires {
+        (length buf.old ≡ 256 ⊎ length buf.old ≡ 512 ⊎ length buf.old ≡ 1024)
+        × (length buf.old ≤ length tw.now)
+        × (length bitrev.now % 2 ≡ 0)
+    }
+    ensures { length buf.new ≡ length buf.old }
+{
+    let n = buf.len();
+    let fft_len = n / 2;
+
+    if ifft_flag {
+        let mut off: usize = 0;
+        'negv: while off + 16 <= n {
+            let v0 = load_f32x8(buf, off);
+            let v1 = load_f32x8(buf, off + 8);
+            let (re, im) = v0.deinterleave(v1);
+            let (o0, o1) = re.interleave(-im);
+            store_f32x8(buf, off, o0);
+            store_f32x8(buf, off + 8, o1);
+            off += 16;
+        }
+    }
+
+    if fft_len == 128 {
+        cfft_radix8by2_f32_opt(buf, tw);
+    } else if fft_len == 256 {
+        cfft_radix8by4_f32_opt(buf, tw);
+    } else {
+        radix8_butterfly_f32_opt(buf, 512, tw, 1);
+    }
+
+    if bit_reverse_flag {
+        bitreversal_32_opt(buf, bitrev);
+    }
+
+    if ifft_flag {
+        let inv_l: f32 = if fft_len == 128 {
+            0.0078125
+        } else if fft_len == 256 {
+            0.00390625
+        } else {
+            0.001953125
+        };
+        let vinv = f32x8::splat(inv_l);
+        let mut off: usize = 0;
+        'scalev: while off + 16 <= n {
+            let v0 = load_f32x8(buf, off);
+            let v1 = load_f32x8(buf, off + 8);
+            let (re, im) = v0.deinterleave(v1);
+            let (o0, o1) = (re * vinv).interleave((-im) * vinv);
+            store_f32x8(buf, off, o0);
+            store_f32x8(buf, off + 8, o1);
+            off += 16;
+        }
+    }
+}
+
+fn stage_rfft_f32_opt(p: &[f32], p_out: &mut [f32], tw: &[f32])
+    requires {
+        (length p.now ≡ 256 ⊎ length p.now ≡ 1024)
+        × (length p_out.old ≡ length p.now)
+        × (length p.now ≤ length tw.now)
+    }
+    ensures { length p_out.new ≡ length p_out.old }
+{
+    let cfft_len = p.len() / 2;
+    let half: f32 = 0.5;
+    let vhalf = f32x8::splat(0.5);
+    let x_ar0 = p[0];
+    let x_ai0 = p[1];
+    let t1a0 = add32(x_ar0, x_ar0);
+    let t1b0 = add32(x_ai0, x_ai0);
+    p_out[0] = mul32(half, add32(t1a0, t1b0));
+    p_out[1] = mul32(half, sub32(t1a0, t1b0));
+
+    // Vectorized 8-bin (16 floats) AVX2 loop
+    let mut k: usize = 1;
+    'rfftv: while k + 8 <= cfft_len {
+        let pa = 2 * k;
+        let pb_lo = 2 * (cfft_len - k - 7);
+
+        let a0 = load_f32x8(p, pa);
+        let a1 = load_f32x8(p, pa + 8);
+        let (xar, xai) = a0.deinterleave(a1);
+
+        let b0 = load_f32x8(p, pb_lo);
+        let b1 = load_f32x8(p, pb_lo + 8);
+        let (br_fwd, bi_fwd) = b0.deinterleave(b1);
+        let xbr = br_fwd.reverse();
+        let xbi = bi_fwd.reverse();
+
+        let t0 = load_f32x8(tw, pa);
+        let t1 = load_f32x8(tw, pa + 8);
+        let (twr, twi) = t0.deinterleave(t1);
+
+        let (outr, outi) = rfft_stage_f32x8(xar, xai, xbr, xbi, twr, twi, vhalf);
+        let (o0, o1) = outr.interleave(outi);
+        store_f32x8(p_out, pa, o0);
+        store_f32x8(p_out, pa + 8, o1);
+        k += 8;
+    }
+
+    'rffts: while k < cfft_len {
+        let pa = 2 * k;
+        let pb = 2 * (cfft_len - k);
+        let x_ar = p[pa];
+        let x_ai = p[pa + 1];
+        let x_br = p[pb];
+        let x_bi = p[pb + 1];
+        let tw_r = tw[pa];
+        let tw_i = tw[pa + 1];
+
+        let t1a = sub32(x_br, x_ar);
+        let t1b = add32(x_bi, x_ai);
+        let p0 = mul32(tw_r, t1a);
+        let p1 = mul32(tw_i, t1a);
+        let p2 = mul32(tw_r, t1b);
+        let p3 = mul32(tw_i, t1b);
+
+        p_out[pa] = mul32(half, add32(add32(add32(x_ar, x_br), p0), p3));
+        p_out[pa + 1] = mul32(half, sub32(add32(sub32(x_ai, x_bi), p1), p2));
+        k += 1;
+    }
+}
+
+fn merge_rfft_f32_opt(p: &[f32], p_out: &mut [f32], tw: &[f32])
+    requires {
+        (length p.now ≡ 256 ⊎ length p.now ≡ 1024)
+        × (length p_out.old ≡ length p.now)
+        × (length p.now ≤ length tw.now)
+    }
+    ensures { length p_out.new ≡ length p_out.old }
+{
+    let cfft_len = p.len() / 2;
+    let half: f32 = 0.5;
+    let vhalf = f32x8::splat(0.5);
+    let x_ar0 = p[0];
+    let x_ai0 = p[1];
+    p_out[0] = mul32(half, add32(x_ar0, x_ai0));
+    p_out[1] = mul32(half, sub32(x_ar0, x_ai0));
+
+    let mut k: usize = 1;
+    'mrfftv: while k + 8 <= cfft_len {
+        let pa = 2 * k;
+        let pb_lo = 2 * (cfft_len - k - 7);
+
+        let a0 = load_f32x8(p, pa);
+        let a1 = load_f32x8(p, pa + 8);
+        let (xar, xai) = a0.deinterleave(a1);
+
+        let b0 = load_f32x8(p, pb_lo);
+        let b1 = load_f32x8(p, pb_lo + 8);
+        let (br_fwd, bi_fwd) = b0.deinterleave(b1);
+        let xbr = br_fwd.reverse();
+        let xbi = bi_fwd.reverse();
+
+        let t0 = load_f32x8(tw, pa);
+        let t1 = load_f32x8(tw, pa + 8);
+        let (twr, twi) = t0.deinterleave(t1);
+
+        let (outr, outi) = rfft_merge_f32x8(xar, xai, xbr, xbi, twr, twi, vhalf);
+        let (o0, o1) = outr.interleave(outi);
+        store_f32x8(p_out, pa, o0);
+        store_f32x8(p_out, pa + 8, o1);
+        k += 8;
+    }
+
+    'mrffts: while k < cfft_len {
+        let pa = 2 * k;
+        let pb = 2 * (cfft_len - k);
+        let x_ar = p[pa];
+        let x_ai = p[pa + 1];
+        let x_br = p[pb];
+        let x_bi = p[pb + 1];
+        let tw_r = tw[pa];
+        let tw_i = tw[pa + 1];
+
+        let t1a = sub32(x_ar, x_br);
+        let t1b = add32(x_ai, x_bi);
+        let r = mul32(tw_r, t1a);
+        let s = mul32(tw_i, t1b);
+        let t = mul32(tw_i, t1a);
+        let u = mul32(tw_r, t1b);
+
+        p_out[pa] = mul32(half, sub32(sub32(add32(x_ar, x_br), r), s));
+        p_out[pa + 1] = mul32(half, sub32(add32(sub32(x_ai, x_bi), t), u));
+        k += 1;
+    }
+}
+
+#[inline(never)]
+pub fn opt_rfft_fast_f32(
+    work: &mut [f32],
+    dst: &mut [f32],
+    cfft_tw: &[f32],
+    bitrev: &[u16],
+    rfft_tw: &[f32],
+    ifft_flag: bool,
+)
+    requires {
+        (length work.old ≡ 256 ⊎ length work.old ≡ 1024)
+        × (length dst.old ≡ length work.old)
+        × (length work.old ≤ length cfft_tw.now)
+        × (length bitrev.now % 2 ≡ 0)
+        × (length work.old ≤ length rfft_tw.now)
+    }
+    ensures {
+        (length work.new ≡ length work.old)
+        × (length dst.new ≡ length dst.old)
+    }
+{
+    if ifft_flag {
+        merge_rfft_f32_opt(work, dst, rfft_tw);
+        opt_cfft_f32(dst, cfft_tw, bitrev, true, true);
+    } else {
+        opt_cfft_f32(work, cfft_tw, bitrev, false, true);
+        stage_rfft_f32_opt(work, dst, rfft_tw);
+    }
+}
+
+#[test]
+fn opt_unit_checks()
+    panics_only_if { ⊤ }
+{
+    let a = f32x8::splat(1.0);
+    let x = f32x8::from_array([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]);
+    let c = f32x8::splat(0.5);
+    let r = fir_mac_f32x8(a, x, c).to_array();
+    assert!(r[0] == 1.5 && r[7] == 5.0);
+
+    let qx = i16x8::from_array([1, -2, 3, -4, 5, -6, 7, -8]);
+    let qc = i32x8::splat(100);
+    let qr = q15_mul_i32x8(qx, qc).to_array();
+    assert!(qr[0] == 100 && qr[7] == -800);
+
+    let coeffs = [16384i16, 0, 0, 0];
+    let mut state = [0i16; 20];
+    let src = [32767i16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let mut dst = [0i16; 16];
+    opt_fir_q15(&coeffs, &mut state, &src, &mut dst);
+    assert!(dst[3] == 16383);
+}

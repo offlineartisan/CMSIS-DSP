@@ -1,0 +1,171 @@
+{
+  "slug": "cmsis_dsp",
+  "upstream_repo": "https://github.com/ARM-software/CMSIS-DSP",
+  "upstream_version": "1.18.0",
+  "upstream_commit": "6c27d38bd524ad829e20b2f95d6e792bea6b9b52",
+  "license": "Apache-2.0",
+  "build": {
+    "arch": "x86_64-linux",
+    "mode": "portable-scalar",
+    "cflags": "-O2 -fno-fast-math",
+    "cmake_options": {
+      "CMAKE_BUILD_TYPE": "Release",
+      "DISABLEFLOAT16": "ON",
+      "HOST": "ON",
+      "NEON": "OFF",
+      "HELIUM": "OFF",
+      "LOOPUNROLL": "ON",
+      "ROUNDING": "OFF"
+    }
+  },
+  "binary_format": {
+    "endianness": "little-endian",
+    "f32": "IEEE-754 binary32 (4 bytes/element)",
+    "q15": "signed two's-complement Q1.15 int16_t (2 bytes/element, range [-32768, 32767])",
+    "complex_interleaved": "[re_0, im_0, re_1, im_1, ...]",
+    "rfft_fast_packed": "[Re(X[0]), Re(X[N/2]), Re(X[1]), Im(X[1]), ..., Re(X[N/2-1]), Im(X[N/2-1])]"
+  },
+  "contract": {
+    "regime_a": {
+      "applies_to": ["q15", "q31"],
+      "spec": "Regime A (exact fixed-point Z / Q-format, 0 LSB drift vs portable scalar libCMSISDSP.a)"
+    },
+    "regime_b": {
+      "applies_to": ["f32"],
+      "spec": "Regime B (bit-exact IEEE-754 binary32, 0 ULP drift vs portable scalar libCMSISDSP.a compiled with -O2 -fno-fast-math)"
+    }
+  },
+  "sanity_summary": {
+    "total_f32_nan": 0,
+    "total_f32_inf": 0,
+    "all_q15_bounds_ok": true
+  },
+  "kernels": {
+    "fir_f32": {
+      "api": ["arm_fir_init_f32", "arm_fir_f32"],
+      "regime": "B",
+      "num_taps": 64,
+      "design": "Hann-windowed sinc lowpass, fc=0.125*fs, DC-normalized",
+      "dc_gain_f32": 1.00000001,
+      "state_len": 4159,
+      "coeffs_file": "inputs/fir_coeffs_f32.bin",
+      "cases": [
+        {"name": "signal_4096", "len": 4096, "input": "inputs/fir_signal_4096_f32.bin", "golden": "golden/fir_f32_signal_4096.bin", "out_min": -0.513974726, "out_max": 0.514253199, "out_rms": 0.247847457},
+        {"name": "impulse_256", "len": 256, "input": "inputs/fir_impulse_256_f32.bin", "golden": "golden/fir_f32_impulse_256.bin", "out_min": -0.049537912, "out_max": 0.24342832, "out_rms": 0.0304250177},
+        {"name": "silence_256", "len": 256, "input": "inputs/fir_silence_256_f32.bin", "golden": "golden/fir_f32_silence_256.bin", "out_min": 0, "out_max": 0, "out_rms": 0}
+      ]
+    },
+    "fir_q15": {
+      "api": ["arm_fir_init_q15", "arm_fir_q15"],
+      "regime": "A",
+      "num_taps": 64,
+      "loopunroll_state_len": 4160,
+      "coeffs_file": "inputs/fir_coeffs_q15.bin",
+      "cases": [
+        {"name": "signal_4096", "len": 4096, "input": "inputs/fir_signal_4096_q15.bin", "golden": "golden/fir_q15_signal_4096.bin", "out_min": -16843, "out_max": 16851, "sat_pos": 0, "sat_neg": 0},
+        {"name": "impulse_256", "len": 256, "input": "inputs/fir_impulse_256_q15.bin", "golden": "golden/fir_q15_impulse_256.bin", "out_min": -1623, "out_max": 7976, "sat_pos": 0, "sat_neg": 0},
+        {"name": "silence_256", "len": 256, "input": "inputs/fir_silence_256_q15.bin", "golden": "golden/fir_q15_silence_256.bin", "out_min": 0, "out_max": 0, "sat_pos": 0, "sat_neg": 0}
+      ]
+    },
+    "biquad_cascade_df2T_f32": {
+      "api": ["arm_biquad_cascade_df2T_init_f32", "arm_biquad_cascade_df2T_f32"],
+      "regime": "B",
+      "num_stages": 2,
+      "order": 4,
+      "design": "4th-order Butterworth lowpass, fc=0.1*fs, bilinear transform",
+      "coeff_layout": "per-stage [b0, b1, b2, -a1_std, -a2_std] (CMSIS-DSP sign convention)",
+      "pole_radii": [0.7954488, 0.544187796],
+      "coeffs_file": "inputs/biquad_coeffs_f32.bin",
+      "coeffs_f32": [0.0779563412, 0.155912682, 0.0779563412, 1.32091343, -0.632738769, 0.0618851967, 0.123770393, 0.0618851967, 1.0485996, -0.296140343],
+      "cases": [
+        {"name": "signal_4096", "len": 4096, "input": "inputs/biquad_signal_4096_f32.bin", "golden": "golden/biquad_f32_signal_4096.bin", "out_min": -0.496974736, "out_max": 0.507082582, "out_rms": 0.24625877},
+        {"name": "long_65536", "len": 65536, "input": "inputs/biquad_long_65536_f32.bin", "golden": "golden/biquad_f32_long_65536.bin", "final_state_golden": "golden/biquad_f32_long_final_state.bin", "out_min": -0.534667194, "out_max": 0.526309967, "out_rms": 0.246813944},
+        {"name": "impulse_256", "len": 256, "input": "inputs/biquad_impulse_256_f32.bin", "golden": "golden/biquad_f32_impulse_256.bin", "out_min": -0.0475631841, "out_max": 0.233457252, "out_rms": 0.0282158939},
+        {"name": "silence_256", "len": 256, "input": "inputs/biquad_silence_256_f32.bin", "golden": "golden/biquad_f32_silence_256.bin", "out_min": 0, "out_max": 0, "out_rms": 0}
+      ]
+    },
+    "rfft_fast_f32": {
+      "api": ["arm_rfft_fast_init_f32", "arm_rfft_fast_f32"],
+      "regime": "B",
+      "layout": "packed rfft_fast_f32 (N floats)",
+      "cases": [
+        {"name": "rfft_256", "n": 256, "input": "inputs/rfft_256_f32.bin", "golden_fwd": "golden/rfft_256_fwd_f32.bin", "golden_inv": "golden/rfft_256_inv_f32.bin", "fwd_min": -36.7245789, "fwd_max": 20.3459091, "roundtrip_max_abs_err": 1.1920929e-07},
+        {"name": "rfft_1024", "n": 1024, "input": "inputs/rfft_1024_f32.bin", "golden_fwd": "golden/rfft_1024_fwd_f32.bin", "golden_inv": "golden/rfft_1024_inv_f32.bin", "fwd_min": -96.142868, "fwd_max": 125.751007, "roundtrip_max_abs_err": 2.38418579e-07}
+      ]
+    },
+    "cfft_f32": {
+      "api": ["arm_cfft_init_f32", "arm_cfft_f32"],
+      "regime": "B",
+      "n": 256,
+      "bit_reverse_flag": 1,
+      "layout": "interleaved complex f32 (2*N floats)",
+      "input": "inputs/cfft_256_f32.bin",
+      "golden_fwd": "golden/cfft_256_fwd_f32.bin",
+      "golden_inv": "golden/cfft_256_inv_f32.bin",
+      "fwd_min": -33.2807922,
+      "fwd_max": 101.948654,
+      "roundtrip_max_abs_err": 1.78813934e-07
+    },
+    "cfft_q15": {
+      "api": ["arm_cfft_init_q15", "arm_cfft_q15"],
+      "regime": "A",
+      "n": 256,
+      "ifft_flag": 0,
+      "bit_reverse_flag": 1,
+      "layout": "interleaved complex q15 (2*N int16_t); CMSIS-DSP Q1.15->Q9.7 scaled output",
+      "input": "inputs/cfft_256_q15.bin",
+      "golden_fwd": "golden/cfft_256_fwd_q15.bin",
+      "fwd_min": -2131,
+      "fwd_max": 6521,
+      "sat_pos": 0,
+      "sat_neg": 0
+    },
+    "controller_f32": {
+      "api": ["arm_pid_init_f32", "arm_pid_f32", "arm_clarke_f32", "arm_park_f32", "arm_inv_park_f32", "arm_inv_clarke_f32"],
+      "regime": "B",
+      "frames": 1024,
+      "pid": {
+        "Kp": 1.20000005, "Ki": 0.0500000007, "Kd": 0.150000006,
+        "A0": 1.39999998, "A1": -1.5, "A2": 0.150000006,
+        "final_state": [-0.221725345, -0.194554523, 3.26176238],
+        "input": "inputs/pid_err_1024_f32.bin",
+        "golden": "golden/pid_out_1024_f32.bin",
+        "out_min": -0.342515916, "out_max": 8.51456833, "out_rms": 5.23276512
+      },
+      "foc_transforms": {
+        "inputs": ["inputs/foc_ia_1024_f32.bin", "inputs/foc_ib_1024_f32.bin", "inputs/foc_sin_1024_f32.bin", "inputs/foc_cos_1024_f32.bin"],
+        "goldens": {
+          "clarke_ialpha": "golden/clarke_ialpha_1024_f32.bin",
+          "clarke_ibeta": "golden/clarke_ibeta_1024_f32.bin",
+          "park_id": "golden/park_id_1024_f32.bin",
+          "park_iq": "golden/park_iq_1024_f32.bin",
+          "inv_park_ialpha": "golden/inv_park_ialpha_1024_f32.bin",
+          "inv_park_ibeta": "golden/inv_park_ibeta_1024_f32.bin",
+          "inv_clarke_ia": "golden/inv_clarke_ia_1024_f32.bin",
+          "inv_clarke_ib": "golden/inv_clarke_ib_1024_f32.bin"
+        },
+        "park_id_rms": 0.763727936, "park_iq_rms": 0.278726532,
+        "roundtrip_max_abs_err_ia": 1.1920929e-07, "roundtrip_max_abs_err_ib": 1.78813934e-07
+      }
+    },
+    "lms_norm_f32": {
+      "api": ["arm_lms_norm_init_f32", "arm_lms_norm_f32"],
+      "regime": "B",
+      "num_taps": 32,
+      "block_size": 4096,
+      "mu": 0.25,
+      "plant_design": "32-tap Hann-windowed sinc lowpass, fc=0.20*fs, additive noise amp=0.005",
+      "inputs": ["inputs/lms_plant_32_f32.bin", "inputs/lms_x_4096_f32.bin", "inputs/lms_ref_4096_f32.bin"],
+      "goldens": {
+        "out": "golden/lms_out_4096_f32.bin",
+        "err": "golden/lms_err_4096_f32.bin",
+        "coeffs_final": "golden/lms_coeffs_final_32_f32.bin"
+      },
+      "out_rms": 0.243402007,
+      "err_rms": 0.0312880385,
+      "init_256_err_rms": 0.122579365,
+      "final_512_err_rms": 0.00303274011,
+      "final_coeff_max_abs_err": 0.00144638866
+    }
+  }
+}

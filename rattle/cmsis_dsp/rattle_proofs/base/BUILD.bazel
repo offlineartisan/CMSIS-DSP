@@ -1,0 +1,16 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "cmsis_dsp_base",
+    deps = [
+        "//dsp_core",
+        "@rattle//library/std",
+    ],
+    visibility = ["//cmsis_dsp:__subpackages__"],
+)
+
+rattle_test(
+    name = "cmsis_dsp_base_test",
+    size = "small",
+    crate = ":cmsis_dsp_base",
+)

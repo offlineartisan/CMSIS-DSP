@@ -1,0 +1,216 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌, ◌<◌, ◌≤◌
+from Rattle.cmsis_dsp_base.crate.given use
+    biquad_df2t_f32_base-given, bitreversal_32-given, cfft_f32_base-given,
+    cfft_radix8by2_f32_base-given, cfft_radix8by4_f32_base-given, fir_f32_base-given,
+    fir_q15_base-given, lms_norm_f32_base-given, merge_rfft_f32_base-given,
+    radix8_butterfly_f32-given, stage_rfft_f32_base-given
+from native.List use length
+from std.Logic use ◌⊎◌
+from std.Path use ◌≡◌
+
+abbrev pub fir_f32_base {𝓁} : fir_f32_base-given {𝓁, _}
+fir_f32_base = record {
+  blk = λ now.
+    (length now.state.old ≡ length now.args.state.old)
+    × (length now.dst.old ≡ length now.args.dst.old)
+    × (now.src_idx ≡ now.dst_idx)
+    × (now.state_base ≡ now.dst_idx)
+    × (now.state_cur ≡ now.dst_idx + now.num_taps - 1)
+    × (now.dst_idx + 8 * now.blk_cnt ≤ now.block_size);
+  blk-measure = λ now. now.blk_cnt;
+  tap = λ now.
+    (length now.state.old ≡ length now.args.state.old)
+    × (length now.dst.old ≡ length now.args.dst.old)
+    × (now.t ≤ now.num_taps);
+  tap-measure = λ now. now.num_taps - now.t;
+  rem = λ now.
+    (length now.state.old ≡ length now.args.state.old)
+    × (length now.dst.old ≡ length now.args.dst.old)
+    × (now.src_idx ≡ now.dst_idx)
+    × (now.state_base ≡ now.dst_idx)
+    × (now.state_cur ≡ now.dst_idx + now.num_taps - 1)
+    × (now.dst_idx ≤ now.block_size);
+  rem-measure = λ now. now.block_size - now.dst_idx;
+  rem_tap = λ now.
+    (length now.state.old ≡ length now.args.state.old)
+    × (length now.dst.old ≡ length now.args.dst.old)
+    × (now.t ≤ now.num_taps);
+  rem_tap-measure = λ now. now.num_taps - now.t;
+  shift = λ now.
+    (length now.state.old ≡ length now.args.state.old)
+    × (length now.dst.old ≡ length now.args.dst.old)
+    × (now.i ≤ now.keep);
+  shift-measure = λ now. now.keep - now.i;
+}
+
+abbrev pub fir_q15_base {𝓁} : fir_q15_base-given {𝓁, _}
+fir_q15_base = record {
+  sample = λ now.
+    (length now.state.old ≡ length now.args.state.old)
+    × (length now.dst.old ≡ length now.args.dst.old)
+    × (now.src_idx ≡ now.dst_idx)
+    × (now.state_base ≡ now.dst_idx)
+    × (now.state_cur ≡ now.dst_idx + now.num_taps - 1)
+    × (now.dst_idx ≤ now.block_size);
+  sample-measure = λ now. now.block_size - now.dst_idx;
+  tap = λ now.
+    (length now.state.old ≡ length now.args.state.old)
+    × (length now.dst.old ≡ length now.args.dst.old)
+    × (now.t ≤ now.num_taps);
+  tap-measure = λ now. now.num_taps - now.t;
+  shift = λ now.
+    (length now.state.old ≡ length now.args.state.old)
+    × (length now.dst.old ≡ length now.args.dst.old)
+    × (now.i ≤ now.keep);
+  shift-measure = λ now. now.keep - now.i;
+}
+
+abbrev pub biquad_df2t_f32_base {𝓁} : biquad_df2t_f32_base-given {𝓁, _}
+biquad_df2t_f32_base = record {
+  stg = λ now.
+    (length now.state.old ≡ length now.args.state.old)
+    × (length now.dst.old ≡ length now.args.dst.old)
+    × (now.stage ≤ now.args.num_stages);
+  stg-measure = λ now. now.args.num_stages - now.stage;
+  s0 = λ now.
+    (length now.state.old ≡ length now.args.state.old)
+    × (length now.dst.old ≡ length now.args.dst.old)
+    × (now.i ≤ now.block_size);
+  s0-measure = λ now. now.block_size - now.i;
+  s1 = λ now.
+    (length now.state.old ≡ length now.args.state.old)
+    × (length now.dst.old ≡ length now.args.dst.old)
+    × (now.i ≤ now.block_size);
+  s1-measure = λ now. now.block_size - now.i;
+}
+
+abbrev pub lms_norm_f32_base {𝓁} : lms_norm_f32_base-given {𝓁, _}
+lms_norm_f32_base = record {
+  blk = λ now.
+    (length now.coeffs.old ≡ length now.args.coeffs.old)
+    × (length now.state.old ≡ length now.args.state.old)
+    × (length now.energy_x0.old ≡ length now.args.energy_x0.old)
+    × (length now.out.old ≡ length now.args.out.old)
+    × (length now.err.old ≡ length now.args.err.old)
+    × (now.state_base ≡ now.n)
+    × (now.state_cur ≡ now.n + now.args.num_taps - 1)
+    × (now.n ≤ now.block_size);
+  blk-measure = λ now. now.block_size - now.n;
+  dot = λ now.
+    (length now.coeffs.old ≡ length now.args.coeffs.old)
+    × (length now.state.old ≡ length now.args.state.old)
+    × (now.t ≤ now.args.num_taps);
+  dot-measure = λ now. now.args.num_taps - now.t;
+  upd = λ now.
+    (length now.coeffs.old ≡ length now.args.coeffs.old)
+    × (length now.state.old ≡ length now.args.state.old)
+    × (now.u ≤ now.args.num_taps);
+  upd-measure = λ now. now.args.num_taps - now.u;
+  shift = λ now.
+    (length now.coeffs.old ≡ length now.args.coeffs.old)
+    × (length now.state.old ≡ length now.args.state.old)
+    × (length now.energy_x0.old ≡ length now.args.energy_x0.old)
+    × (length now.out.old ≡ length now.args.out.old)
+    × (length now.err.old ≡ length now.args.err.old)
+    × (now.i ≤ now.keep);
+  shift-measure = λ now. now.keep - now.i;
+}
+
+abbrev pub bitreversal_32 {𝓁} : bitreversal_32-given {𝓁, _}
+bitreversal_32 = record {
+  br = λ now.
+    (length now.buf.old ≡ length now.args.buf.old)
+    × (now.i ≤ now.tlen);
+  br-measure = λ now. now.tlen - now.i;
+}
+
+abbrev pub radix8_butterfly_f32 {𝓁} : radix8_butterfly_f32-given {𝓁, _}
+radix8_butterfly_f32 = record {
+  stage = λ now.
+    (length now.p_src.old ≡ length now.args.p_src.old)
+    × ((now.n2 ≡ 512) ⊎ (now.n2 ≡ 64) ⊎ (now.n2 ≡ 8) ⊎ (now.n2 ≡ 1))
+    × (now.n2 ≤ now.args.fft_len)
+    × (now.n2 * now.twid_coef_modifier ≤ 512);
+  stage-measure = λ now. now.n2;
+  zero = λ now.
+    (length now.p_src.old ≡ length now.args.p_src.old)
+    × (now.i1 % now.n1 ≡ 0)
+    × (now.i1 ≤ now.args.fft_len);
+  zero-measure = λ now. now.args.fft_len - now.i1;
+  tw = λ now.
+    (length now.p_src.old ≡ length now.args.p_src.old)
+    × (1 ≤ now.j)
+    × (now.j ≤ now.n2)
+    × (now.ia1 ≤ now.j * now.twid_coef_modifier);
+  tw-measure = λ now. now.n2 - now.j;
+  inner = λ now.
+    (length now.p_src.old ≡ length now.args.p_src.old)
+    × (now.k1 % now.n1 ≡ now.j)
+    × (now.k1 ≤ now.args.fft_len + now.n1);
+  inner-measure = λ now. now.args.fft_len + now.n1 - now.k1;
+}
+
+abbrev pub cfft_radix8by2_f32_base {𝓁} : cfft_radix8by2_f32_base-given {𝓁, _}
+cfft_radix8by2_f32_base = record {
+  r82 = λ now.
+    (length now.p1.old ≡ 256)
+    × (now.k ≤ 16)
+    × (now.i1 ≡ 4 * now.k)
+    × (now.i2 ≡ 128 + 4 * now.k)
+    × (now.m1 ≡ 64 + 4 * now.k)
+    × (now.m2 ≡ 192 + 4 * now.k)
+    × (now.tw_i ≡ 4 * now.k);
+  r82-measure = λ now. 16 - now.k;
+}
+
+abbrev pub cfft_radix8by4_f32_base {𝓁} : cfft_radix8by4_f32_base-given {𝓁, _}
+cfft_radix8by4_f32_base = record {
+  r84 = λ now.
+    (length now.buf.old ≡ 512)
+    × (now.k ≤ 31)
+    × (now.p1 ≡ 2 + 2 * now.k)
+    × (now.p2 ≡ 130 + 2 * now.k)
+    × (now.p3 ≡ 258 + 2 * now.k)
+    × (now.p4 ≡ 386 + 2 * now.k)
+    × (now.e1 + 2 * now.k ≡ 127)
+    × (now.e2 + 2 * now.k ≡ 255)
+    × (now.e3 + 2 * now.k ≡ 383)
+    × (now.e4 + 2 * now.k ≡ 511)
+    × (now.tw2 ≡ 2 + 2 * now.k)
+    × (now.tw3 ≡ 4 + 4 * now.k)
+    × (now.tw4 ≡ 6 + 6 * now.k);
+  r84-measure = λ now. 31 - now.k;
+}
+
+abbrev pub cfft_f32_base {𝓁} : cfft_f32_base-given {𝓁, _}
+cfft_f32_base = record {
+  neg = λ now.
+    (length now.buf.old ≡ length now.args.buf.old)
+    × (now.i ≤ now.fft_len);
+  neg-measure = λ now. now.fft_len - now.i;
+  scale = λ now.
+    (length now.buf.old ≡ length now.args.buf.old)
+    × (now.i ≤ now.fft_len);
+  scale-measure = λ now. now.fft_len - now.i;
+}
+
+abbrev pub stage_rfft_f32_base {𝓁} : stage_rfft_f32_base-given {𝓁, _}
+stage_rfft_f32_base = record {
+  rfft = λ now.
+    (length now.p_out.old ≡ length now.args.p_out.old)
+    × (1 ≤ now.k)
+    × (now.k ≤ now.cfft_len);
+  rfft-measure = λ now. now.cfft_len - now.k;
+}
+
+abbrev pub merge_rfft_f32_base {𝓁} : merge_rfft_f32_base-given {𝓁, _}
+merge_rfft_f32_base = record {
+  mrfft = λ now.
+    (length now.p_out.old ≡ length now.args.p_out.old)
+    × (1 ≤ now.k)
+    × (now.k ≤ now.cfft_len);
+  mrfft-measure = λ now. now.cfft_len - now.k;
+}
